@@ -3173,7 +3173,7 @@ class EvacLab(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         if sys.platform.startswith('win'):
             try:
-                self.state('zoomed')   # start maximised on Windows
+                self.wm_state('zoomed')   # start maximised on Windows (self.state is the engine state)
             except tk.TclError:
                 pass
 
