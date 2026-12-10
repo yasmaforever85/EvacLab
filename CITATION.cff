@@ -1,13 +1,13 @@
 cff-version: 1.2.0
-message: "Si usa este software, por favor cítelo como se indica."
-title: "EvacLab: laboratorio de rayos X del metamodelo determinista de evacuación"
+message: "If you use this software, please cite it as below."
+title: "EvacLab: X-ray laboratory for a deterministic evacuation metamodel"
 version: "1.0"
 date-released: "2026-12-10"
 authors:
   - family-names: "Fernández-Fernández"
     given-names: "Yasmany"
     orcid: "https://orcid.org/0000-0002-9530-4028"
-    affiliation: "Universidad de La Habana (MATCOM); Universidad Politécnica Estatal del Carchi (UPEC)"
+    affiliation: "University of Havana (MATCOM); Universidad Politécnica Estatal del Carchi (UPEC)"
 repository-code: "https://github.com/yasmaforever85/EvacLab"
 keywords:
   - evacuation planning
