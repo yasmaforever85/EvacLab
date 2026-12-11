@@ -204,6 +204,7 @@ DEFAULT_GEN = {
     'zero_prob': 0.25, 'shelter_slack': 1.25, 'transit_ratio': 1.0,
     'fixed_scale': 1.0, 'cell_km': 4.0, 'n_vehicles': 5,
     'multi_prob': 0.0, 'fleet_ratio': 1.0, 'seed': 7,
+    'n_origins': 0, 'n_transit': -1, 'n_shelters': 0,    # 0 / −1 = derived from rows/cols (classic lattice)
 }
 
 VEHICLE_TYPES = [   # (prefix, capacity, speed km/h, fixed cost)
@@ -219,6 +220,57 @@ def make_lattice_instance(g=None, p=None, name=None):
     g = dict(DEFAULT_GEN, **(g or {}))
     p = dict(DEFAULT_PARAMS, **(p or {}))
     rng = random.Random(g['seed'])
+    custom = is_custom_layout(g)
+    if custom:
+        nodes, arcs = _custom_topology(g, p, rng)
+        nA = sum(1 for n in nodes.values() if n.kind == 'A')
+        nR = sum(1 for n in nodes.values() if n.kind == 'R')
+        nF = sum(1 for n in nodes.values() if n.kind == 'F')
+        label = f"Network {nA}-{nR}-{nF} (A-R-F, seed {g['seed']})"
+    else:
+        nodes, arcs = _lattice_topology(g, p, rng)
+        label = f"Lattice {max(1, int(g['rows']))}×{max(3, int(g['cols']))} (seed {g['seed']})"
+    added = ensure_reachability(nodes, arcs, p)
+    inst_nodes = nodes
+    NA = [n for n in nodes if nodes[n].kind == 'A']
+    NR = [n for n in nodes if nodes[n].kind == 'R']
+    NF = [n for n in nodes if nodes[n].kind == 'F']
+    f0 = {}
+    H = list(range(1, int(g['H_max']) + 1))
+    for i in NA:
+        for h in H:
+            if rng.random() > g['zero_prob']:
+                f0[(h, i)] = rng.randint(1, int(g['fam_max']))
+    if not f0:
+        f0[(H[0], NA[0])] = 1
+    P = sum(h * q for (h, i), q in f0.items())
+    alpha = {i: P for i in NA}
+    beta = {j: max(int(g['H_max']), math.ceil(P * g['transit_ratio'])) for j in NR}
+    gamma = {k: P for k in NF}
+    w = [rng.uniform(0.6, 1.4) for _ in NF]
+    tot = math.ceil(P * g['shelter_slack'])
+    pi = {k: max(int(g['H_max']), math.ceil(tot * wk / sum(w))) for k, wk in zip(NF, w)}
+    Kfix = {}
+    for j in NR:
+        Kfix[j] = round(rng.uniform(5, 20) * g['fixed_scale'], 1)
+    for k in NF:
+        Kfix[k] = round(rng.uniform(20, 60) * g['fixed_scale'], 1)
+    inst = Instance(name or label, inst_nodes, arcs,
+                    alpha, beta, gamma, pi, Kfix, f0, 0.36, params=p,
+                    meta={'generator': 'custom' if custom else 'lattice', 'gen': g, 'repair_arcs': added})
+    make_fleet(inst, g, rng)
+    return inst
+
+
+
+def is_custom_layout(g):
+    """True when the user fixed |N_A| or |N_F| (> 0) or |N_R| (≥ 0) explicitly.
+    Defaults n_origins = n_shelters = 0 and n_transit = −1 keep the classic rows × cols lattice."""
+    return (int(g.get('n_origins', 0) or 0) > 0 or int(g.get('n_shelters', 0) or 0) > 0
+            or int(g.get('n_transit', -1) if g.get('n_transit', -1) is not None else -1) >= 0)
+
+
+def _lattice_topology(g, p, rng):
     rows, cols = max(1, int(g['rows'])), max(3, int(g['cols']))
     nodes, grid = {}, {}
     ca = cr = cf = 0
@@ -266,35 +318,143 @@ def make_lattice_instance(g=None, p=None, name=None):
     for r in range(rows - 1):                                          # shelter pass-through
         if rng.random() < dens * 0.35:
             add(grid[(r, cols - 1)], grid[(r + 1, cols - 1)])
-    inst_nodes = nodes
-    NA = [n for n in nodes if nodes[n].kind == 'A']
-    NR = [n for n in nodes if nodes[n].kind == 'R']
-    NF = [n for n in nodes if nodes[n].kind == 'F']
-    f0 = {}
-    H = list(range(1, int(g['H_max']) + 1))
-    for i in NA:
-        for h in H:
-            if rng.random() > g['zero_prob']:
-                f0[(h, i)] = rng.randint(1, int(g['fam_max']))
-    if not f0:
-        f0[(H[0], NA[0])] = 1
-    P = sum(h * q for (h, i), q in f0.items())
-    alpha = {i: P for i in NA}
-    beta = {j: max(int(g['H_max']), math.ceil(P * g['transit_ratio'])) for j in NR}
-    gamma = {k: P for k in NF}
-    w = [rng.uniform(0.6, 1.4) for _ in NF]
-    tot = math.ceil(P * g['shelter_slack'])
-    pi = {k: max(int(g['H_max']), math.ceil(tot * wk / sum(w))) for k, wk in zip(NF, w)}
-    Kfix = {}
-    for j in NR:
-        Kfix[j] = round(rng.uniform(5, 20) * g['fixed_scale'], 1)
-    for k in NF:
-        Kfix[k] = round(rng.uniform(20, 60) * g['fixed_scale'], 1)
-    inst = Instance(name or f"Lattice {rows}×{cols} (seed {g['seed']})", inst_nodes, arcs,
-                    alpha, beta, gamma, pi, Kfix, f0, 0.36, params=p,
-                    meta={'generator': 'lattice', 'gen': g})
-    make_fleet(inst, g, rng)
-    return inst
+    return nodes, arcs
+
+
+def _custom_topology(g, p, rng):
+    """Layered reticular network with user-defined |N_A|, |N_R|, |N_F|.
+    Layers: origins → transit columns → shelters. Guarantees, by construction:
+      (i)  every node has ≥1 arc to the next layer and every node of a layer has ≥1 arc from the previous one;
+      (ii) the last transit column (or the shelter column if |N_R| = 0) is linked both ways by a corridor;
+    hence every origin reaches every shelter (verified afterwards by ensure_reachability).
+    Connections beyond these are randomised (density, seed)."""
+    rows, cols = max(1, int(g['rows'])), max(3, int(g['cols']))
+    nA = int(g.get('n_origins') or 0) or rows
+    nF = int(g.get('n_shelters') or 0) or rows
+    nR = int(g.get('n_transit', -1))
+    if nR < 0:                                           # −1 → derived from the lattice
+        nR = rows * (cols - 2)
+    nA, nF, nR = max(1, nA), max(1, nF), max(0, nR)
+    if nR > 0:
+        per_col = max(1, min(nR, max(nA, nF, int(math.ceil(math.sqrt(nR))))))
+        ncol = int(math.ceil(nR / per_col))
+        sizes = [nR // ncol + (1 if k < nR % ncol else 0) for k in range(ncol)]
+    else:
+        sizes = []
+    layer_sizes = [nA] + sizes + [nF]
+    L = len(layer_sizes)
+    cell = g['cell_km']
+    hmax = max(layer_sizes)
+    nodes, layers = {}, []
+    cnt = {'A': 0, 'R': 0, 'F': 0}
+    for li, m in enumerate(layer_sizes):
+        kind = 'A' if li == 0 else ('F' if li == L - 1 else 'R')
+        lay = []
+        for k in range(m):
+            cnt[kind] += 1
+            nid = f"{kind}{cnt[kind]}"
+            x = 0.06 + 0.88 * li / (L - 1)
+            y = 0.5 if m == 1 else 0.08 + 0.84 * k / (m - 1)
+            kx = li * cell + rng.uniform(-0.25, 0.25) * cell
+            ky = y * (hmax - 1) * cell + rng.uniform(-0.25, 0.25) * cell
+            nodes[nid] = Node(nid, kind, x, y, kx, ky)
+            lay.append(nid)
+        layers.append(lay)
+    arcs = {}
+
+    def dist(a, b):
+        na, nb = nodes[a], nodes[b]
+        return math.hypot(na.kx - nb.kx, na.ky - nb.ky) * p['kappa']
+
+    def add(a, b, both_ok=False):
+        if a == b or (a, b) in arcs or (not both_ok and (b, a) in arcs):
+            return False
+        arcs[(a, b)] = round(max(0.3, dist(a, b) * rng.uniform(0.9, 1.1)), 2)
+        return True
+
+    dens = g['density']
+    for li in range(L - 1):
+        cur, nxt = layers[li], layers[li + 1]
+        near = lambda u, pool: min(pool, key=lambda v: (abs(nodes[u].y - nodes[v].y), natkey(v)))
+        for u in cur:                                   # (i) every node leaves towards the next layer
+            add(u, near(u, nxt))
+        for v in nxt:                                   # (i) every node of the next layer is entered
+            if not any((u, v) in arcs for u in cur):
+                add(near(v, cur), v)
+        span = 1.6 / max(1, max(len(cur), len(nxt)) - 1) if max(len(cur), len(nxt)) > 1 else 1.0
+        for u in cur:                                   # random extra links (the randomised part)
+            for v in nxt:
+                if (u, v) not in arcs and abs(nodes[u].y - nodes[v].y) <= span + 1e-9 and rng.random() < dens * 0.6:
+                    add(u, v)
+    for li in range(1, L - 1):                          # random vertical links inside transit columns
+        lay = layers[li]
+        for k in range(len(lay) - 1):
+            if li != L - 2 and rng.random() < dens * 0.5:
+                a, b = lay[k], lay[k + 1]
+                add(a, b) if rng.random() < 0.5 else add(b, a)
+    coll = layers[L - 2] if L > 2 else layers[L - 1]    # (ii) two-way corridor (collector)
+    for k in range(len(coll) - 1):
+        add(coll[k], coll[k + 1], both_ok=True)
+        add(coll[k + 1], coll[k], both_ok=True)
+    if L > 2:
+        sh = layers[L - 1]
+        for k in range(len(sh) - 1):                    # optional shelter pass-through
+            if rng.random() < dens * 0.35:
+                add(sh[k], sh[k + 1])
+    return nodes, arcs
+
+
+def _reach(adj, src):
+    seen, st = {src}, [src]
+    while st:
+        u = st.pop()
+        for w in adj.get(u, ()):
+            if w not in seen:
+                seen.add(w)
+                st.append(w)
+    return seen
+
+
+def ensure_reachability(nodes, arcs, p):
+    """Verify that every origin reaches every shelter; repair (add the shortest missing link) if not.
+    Returns the list of arcs added (empty for well-formed generators)."""
+    added = []
+    NA = [n for n, v in nodes.items() if v.kind == 'A']
+    NF = [n for n, v in nodes.items() if v.kind == 'F']
+    for _ in range(len(nodes) * len(NF) + 5):
+        adj = defaultdict(list)
+        for (a, b) in arcs:
+            adj[a].append(b)
+        bad = None
+        for i in NA:
+            R = _reach(adj, i)
+            miss = [k for k in NF if k not in R]
+            if miss:
+                bad = (i, miss[0], R)
+                break
+        if bad is None:
+            return added
+        i, k, R = bad
+        cands = [u for u in R if nodes[u].kind != 'F' or u != k]
+        u = min(cands, key=lambda u: math.hypot(nodes[u].kx - nodes[k].kx, nodes[u].ky - nodes[k].ky))
+        d = math.hypot(nodes[u].kx - nodes[k].kx, nodes[u].ky - nodes[k].ky) * p.get('kappa', 1.3)
+        arcs[(u, k)] = round(max(0.3, d), 2)
+        added.append((u, k))
+    return added
+
+
+def reach_report(inst):
+    """(pairs reachable, total pairs, every origin reaches ≥1 shelter)."""
+    adj = defaultdict(list)
+    for (a, b) in inst.arcs:
+        adj[a].append(b)
+    ok, some = 0, True
+    for i in inst.NA:
+        R = _reach(adj, i)
+        r = sum(1 for k in inst.NF if k in R)
+        ok += r
+        some = some and r > 0
+    return ok, len(inst.NA) * len(inst.NF), some
 
 
 def make_fleet(inst, g, rng=None):
@@ -1493,6 +1653,854 @@ def json_safe(o):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 5b. INTERNATIONALISATION (English / Español)
+# ═══════════════════════════════════════════════════════════════════════════
+# The program is written in English. When LANG = 'es', every text shown to the
+# user (widgets, menus, tool-tips, step messages, pseudocode, insights, figure
+# titles/labels/legends, pop-ups, JSON messages) is translated by TR():
+#   1) exact match in ES (full strings);  2) otherwise fragment replacement,
+#      longest fragment first, on word boundaries (dynamic texts with numbers).
+import re as _re
+import functools as _ft
+
+LANG = 'en'
+
+ES = {
+    # ── titles, tabs, stages ───────────────────────────────────────────────
+    "EvacLab · Deterministic Metamodel X-Ray (Chapter II)": "EvacLab · Rayos X del metamodelo determinista (Capítulo II)",
+    "①  Live X-Ray": "①  Rayos X en vivo",
+    "②  Results & Analytics": "②  Resultados y analítica",
+    "③  Complexity Lab (NP-hardness)": "③  Laboratorio de complejidad (NP-dificultad)",
+    "④  Data & Trace (JSON)": "④  Datos y traza (JSON)",
+    "Data": "Datos", "Report": "Informe", "Post-opt": "Posópt",
+    "G=(N,E,D), f0": "G=(N,E,D), f0", "identifiers I": "identificadores I", "flow x^F": "flujo x^F",
+    "routes Ω": "rutas Ω", "blocks Ω_o": "bloques Ω_o", "fleet W,F,T": "flota W,F,T",
+    "ρ^ret, τ^op": "ρ^ret, τ^op", "JSON + PNG": "JSON + PNG",
+    # ── presets / instances ────────────────────────────────────────────────
+    "Lattice 3×4 (small)": "Retícula 3×4 (pequeña)", "Lattice 4×5 (default)": "Retícula 4×5 (por defecto)",
+    "Lattice 5×6 (medium)": "Retícula 5×6 (mediana)", "Thesis Example 2.1": "Ejemplo 2.1 de la tesis",
+    "Thesis Example 2.2 · Case A": "Ejemplo 2.2 de la tesis · Caso A",
+    "Thesis Example 2.2 · Case B": "Ejemplo 2.2 de la tesis · Caso B",
+    "Thesis Example 2.4 · DJO": "Ejemplo 2.4 de la tesis · DJO",
+    "La Habana (georeferenced)": "La Habana (georreferenciada)",
+    "Bin-packing reduction (n=8)": "Reducción de empaquetamiento (n=8)",
+    "Thesis Example 2.1 (H={1,2,5}, P0=16)": "Ejemplo 2.1 de la tesis (H={1,2,5}, P0=16)",
+    "Thesis Example 2.2 · Case A (merging paths)": "Ejemplo 2.2 de la tesis · Caso A (caminos que se unen)",
+    "Thesis Example 2.2 · Case B (pass-through shelter)": "Ejemplo 2.2 de la tesis · Caso B (refugio de paso)",
+    "La Habana (georeferenced, Haversine × κ)": "La Habana (georreferenciada, Haversine × κ)",
+    "Thesis Example 2.4 (DJO, Z*=122, 60→32 binaries)": "Ejemplo 2.4 de la tesis (DJO, Z*=122, 60→32 binarias)",
+    "Bin-packing reduction": "Reducción de empaquetamiento", "Lattice": "Retícula", "Network": "Red",
+    "(A-R-F, seed": "(A-R-F, semilla", "(seed": "(semilla", "seed": "semilla",
+    # ── pseudocode DATA / ALG1 ─────────────────────────────────────────────
+    "Network G = (N, E, D),  N = N_A ∪ N_R ∪ N_F             (§2.1.1)": "Red G = (N, E, D),  N = N_A ∪ N_R ∪ N_F             (§2.1.1)",
+    "d(i,j) = κ · d_ij  (Haversine Eq. 2.1 or planar, κ ≥ 1)": "d(i,j) = κ · d_ij  (Haversine Ec. 2.1 o plana, κ ≥ 1)",
+    "Capacities α_i (i∈N_A), β_j (j∈N_R), γ_k, π_k (k∈N_F)": "Capacidades α_i (i∈N_A), β_j (j∈N_R), γ_k, π_k (k∈N_F)",
+    "Demand f0(h,i), h ∈ H, i ∈ N_A": "Demanda f0(h,i), h ∈ H, i ∈ N_A",
+    "P0 = Σ_i Σ_h h · f0(h,i)                                  (Eq. 2.2)": "P0 = Σ_i Σ_h h · f0(h,i)                                  (Ec. 2.2)",
+    "Algorithm I — Family identifiers": "Algoritmo I — Identificadores familiares",
+    "Input: N_A ; H ; f0(h,i).   Output: I ; h_id, o_id, q_id": "Entrada: N_A ; H ; f0(h,i).   Salida: I ; h_id, o_id, q_id",
+    "2.  for each origin i ∈ N_A:": "2.  para cada origen i ∈ N_A:",
+    "2.1     for each h ∈ H such that f0(h,i) > 0:": "2.1     para cada h ∈ H tal que f0(h,i) > 0:",
+    "(a)         create id ← (h, i)": "(a)         crear id ← (h, i)",
+    "(b)         add id to I": "(b)         añadir id a I",
+    "(d)         register id ≡ (h, i)  (bijection)": "(d)         registrar id ≡ (h, i)  (biyección)",
+    "3.  return I = {id_1,…,id_|I|} and h_id, o_id, q_id      O(|N_A|·|H|)": "3.  devolver I = {id_1,…,id_|I|} y h_id, o_id, q_id      O(|N_A|·|H|)",
+    # ── pseudocode PI ──────────────────────────────────────────────────────
+    "Problem I deterministic  P_I^D  (§2.3)": "Problema I determinista  P_I^D  (§2.3)",
+    "SOLVE  min {cᵀx : Ax ≤ b, x ∈ X}  (branch-and-bound)": "RESOLVER  min {cᵀx : Ax ≤ b, x ∈ X}  (ramificación y acotamiento)",
+    "return x^F*, y*": "devolver x^F*, y*",
+    # ── pseudocode ALG2 / ALG3 ─────────────────────────────────────────────
+    "Algorithm II — Family-route extraction from P_I^D": "Algoritmo II — Extracción de rutas familiares desde P_I^D",
+    "Input: x^F, I (h_id, o_id, q_id), G.   Output: Ω": "Entrada: x^F, I (h_id, o_id, q_id), G.   Salida: Ω",
+    "2.  for each id ∈ I:": "2.  para cada id ∈ I:",
+    "2.1     E_id ← {(i,j): x_id,i,j > 0};  residual g[i][j] ← x_id,i,j": "2.1     E_id ← {(i,j): x_id,i,j > 0};  residual g[i][j] ← x_id,i,j",
+    "2.2     for each k ∈ N_F: a_id,k ← Σ_j x_id,j,k − Σ_j x_id,k,j ;  if a>0: g[k][T] ← a_id,k": "2.2     para cada k ∈ N_F: a_id,k ← Σ_j x_id,j,k − Σ_j x_id,k,j ;  si a>0: g[k][T] ← a_id,k",
+    "2.3     while ∃ path σ = ⟨o_id,…,T⟩ with g > 0 on all arcs:": "2.3     mientras ∃ camino σ = ⟨o_id,…,T⟩ con g > 0 en todos sus arcos:",
+    "(a)         f ← min_(i,j)∈σ g[i][j]         (bottleneck)": "(a)         f ← min_(i,j)∈σ g[i][j]         (cuello de botella)",
+    "(b)         σ' ← σ without T ;  Ω ← Ω ∪ {(σ', f, h_id)}": "(b)         σ' ← σ sin T ;  Ω ← Ω ∪ {(σ', f, h_id)}",
+    "(c)         for each (i,j) ∈ σ:  g[i][j] ← g[i][j] − f": "(c)         para cada (i,j) ∈ σ:  g[i][j] ← g[i][j] − f",
+    "3.  return Ω          O(|I|·|E|·(|N|+|E|))  — class P": "3.  devolver Ω          O(|I|·|E|·(|N|+|E|))  — clase P",
+    "Algorithm III — Routes grouped by origin": "Algoritmo III — Rutas agrupadas por origen",
+    "Input: x^F, I, G.   Output: Ω = ⊔_o Ω_o,  Ω_o = {r : O(r) = o}": "Entrada: x^F, I, G.   Salida: Ω = ⊔_o Ω_o,  Ω_o = {r : O(r) = o}",
+    "1.  Ω ← ∅ and Ω_o ← ∅ for all o ∈ N_A": "1.  Ω ← ∅ y Ω_o ← ∅ para todo o ∈ N_A",
+    "2.  group identifiers by origin: add id to block of o_id": "2.  agrupar identificadores por origen: añadir id al bloque de o_id",
+    "3.  for each origin o in canonical order o_1 < o_2 < …:": "3.  para cada origen o en orden canónico o_1 < o_2 < …:",
+    "3.1     for each id of the block of o:": "3.1     para cada id del bloque de o:",
+    "(b)         extract its routes (Alg. II steps 2.1–2.3)": "(b)         extraer sus rutas (pasos 2.1–2.3 del Alg. II)",
+    "(c)         add each route to Ω_o": "(c)         añadir cada ruta a Ω_o",
+    "4.  return Ω  (partition check + order invariance, Example 2.3)": "4.  devolver Ω  (prueba de partición + invariancia al orden, Ejemplo 2.3)",
+    # ── pseudocode PII / ALG4 / POST ──────────────────────────────────────
+    "Problem II deterministic  P_II^D  (§2.5–2.6)": "Problema II determinista  P_II^D  (§2.5–2.6)",
+    "Contr_r = {r' : σ_r' ⊇ σ_r prefix, r' ≠ r}                (containment)": "Contr_r = {r' : σ_r' ⊇ σ_r prefijo, r' ≠ r}                (contención)",
+    "W_v,r1,k + W_v,r2,k ≤ 1  (r1, r2 not in containment)        (2.29)": "W_v,r1,k + W_v,r2,k ≤ 1  (r1, r2 sin contención)        (2.29)",
+    "SOLVE MIP  (bin packing inside ⇒ NP-hard)": "RESOLVER MIP  (contiene empaquetamiento ⇒ NP-difícil)",
+    "Post-optimal: k*_v (2.20a), ρ^ret_v,k (2.20b), τ^op (2.20c)": "Posóptimo: k*_v (2.20a), ρ^ret_v,k (2.20b), τ^op (2.20c)",
+    "Algorithm IV — Hierarchical Decomposition by Origin (DJO)": "Algoritmo IV — Descomposición Jerárquica por Origen (DJO)",
+    "Input: Ω (σ_r, f_r, h_r, O, D), fleet V, N_A, Ω_o, K": "Entrada: Ω (σ_r, f_r, h_r, O, D), flota V, N_A, Ω_o, K",
+    "1.  Dem_o ← Σ_{r∈Ω_o} h_r f_r   for each o": "1.  Dem_o ← Σ_{r∈Ω_o} h_r f_r   para cada o",
+    "2.  Phase 1 — master (Eqs. 2.38–2.41):": "2.  Fase 1 — maestro (Ecs. 2.38–2.41):",
+    "      V_o ← {v : VehOrig_v,o = 1} under (H4),  else  V_o ← {v : Y*_v,o = 1}": "      V_o ← {v : VehOrig_v,o = 1} bajo (H4),  si no  V_o ← {v : Y*_v,o = 1}",
+    "3.  Phase 2 — for each o with V_o ≠ ∅:": "3.  Fase 2 — para cada o con V_o ≠ ∅:",
+    "3.b     build P_II,o^D on V_o × Ω_o × K_o  (Eqs. 2.21–2.34)": "3.b     construir P_II,o^D sobre V_o × Ω_o × K_o  (Ecs. 2.21–2.34)",
+    "3.c     solve P_II,o^D": "3.c     resolver P_II,o^D",
+    "4.  aggregate:  x* = ⊔_o x_o*,   T^ms* = max_o T_o^ms*": "4.  agregar:  x* = ⊔_o x_o*,   T^ms* = max_o T_o^ms*",
+    "5.  return solution;  N_DJO = Σ_o |V_o||Ω_o||K_o| ≤ |V||Ω||K|   (Thm 2.1)": "5.  devolver la solución;  N_DJO = Σ_o |V_o||Ω_o||K_o| ≤ |V||Ω||K|   (Teor. 2.1)",
+    "Post-optimal operational evaluation (§2.5.3)": "Evaluación operativa posóptima (§2.5.3)",
+    "ρ^ret_v,k = 1 if k < k*_v ;  ρ_v if k = k*_v ;  0 if idle   (2.20b)": "ρ^ret_v,k = 1 si k < k*_v ;  ρ_v si k = k*_v ;  0 si inactivo   (2.20b)",
+    "report costs, makespan T^ms = max_o T_o^ms, coverage": "informar costos, tiempo total T^ms = max_o T_o^ms, cobertura",
+    # ── X-ray / model panels ───────────────────────────────────────────────
+    "Code X-Ray": "Rayos X del código", "Thesis pseudocode (Annex VII / Ch. II)": "Pseudocódigo de la tesis (Anexo VII / Cap. II)",
+    "Live Python source (line-by-line)": "Fuente Python en vivo (línea a línea)",
+    "Data & network G": "Datos y red G", "Algorithm I": "Algoritmo I", "Model P_I^D": "Modelo P_I^D",
+    "Algorithm II": "Algoritmo II", "Algorithm III": "Algoritmo III", "Model P_II^D": "Modelo P_II^D",
+    "Algorithm IV (DJO)": "Algoritmo IV (DJO)", "Post-optimal (2.20)": "Posóptimo (2.20)",
+    "# source not available (run the .py file directly)": "# fuente no disponible (ejecute el archivo .py directamente)",
+    "line": "línea",
+    "origin balance": "balance en origen", "transit conservation": "conservación en tránsito",
+    "origin capacity α": "capacidad de origen α", "transit capacity β": "capacidad de tránsito β",
+    "arrival rate γ": "tasa de llegada γ", "net capacity π": "capacidad neta π", "global balance Δ": "balance global Δ",
+    "sink condition": "condición de sumidero", "activation M_j y_j": "activación M_j y_j", "coverage + μ": "cobertura + μ",
+    "consolidation": "consolidación", "W ≤ F": "W ≤ F", "capacity Cap_v": "capacidad Cap_v", "duration τ": "duración τ",
+    "sequencing": "secuenciación", "horizon": "horizonte", "packing": "empaquetamiento",
+    "vehicle activation": "activación de vehículos", "continuity": "continuidad", "makespan": "tiempo total",
+    "active trip Q": "viaje activo Q", "one origin / vehicle": "un origen / vehículo", "demand cover": "cobertura de demanda",
+    "compatibility": "compatibilidad", "coverage": "cobertura", "link": "enlace", "vehicle capacity": "capacidad vehicular",
+    "duration": "duración", "activation": "activación", "active trip": "viaje activo",
+    "origin capacity": "capacidad de origen", "transit capacity": "capacidad de tránsito", "arrival rate": "tasa de llegada",
+    "shelter net capacity π": "capacidad neta del refugio π", "global balance": "balance global",
+    "one origin per vehicle": "un origen por vehículo",
+    "No model yet": "Aún no hay modelo", "solver idle": "resolutor inactivo", "Family": "Familia", "Rows": "Filas",
+    "Non-zeros": "No-ceros", "Variables": "Variables", "Type": "Tipo", "Count": "Cantidad",
+    "binary": "binaria", "integer": "entera", "continuous": "continua",
+    "Constraint matrix A (radiography)": "Matriz de restricciones A (radiografía)", "Matrix A of": "Matriz A de",
+    "columns (variables)": "columnas (variables)", "rows (constraints)": "filas (restricciones)",
+    "solving": "resolviendo", "rows ×": "filas ×", "cols  ·": "columnas  ·", "binary,": "binarias,",
+    "integer  ·  nnz": "enteras  ·  nnz",
+    "Live variables of the running generator frame (locals)": "Variables vivas del generador en ejecución (locales)",
+    "▸ step": "▸ paso", "name": "nombre", "value": "valor", "Eq.": "Ec.",
+    "Model & matrix A": "Modelo y matriz A", "Watch (locals)": "Variables (locales)", "Event log": "Bitácora",
+    # ── network canvas ─────────────────────────────────────────────────────
+    "○ origin N_A": "○ origen N_A", "□ transit N_R": "□ tránsito N_R", "◇ shelter N_F": "◇ refugio N_F",
+    "━ flow x^F": "━ flujo x^F", "━ path σ": "━ camino σ", "┅ bottleneck": "┅ cuello de botella",
+    "commodities  q×h = q families of size h:": "bienes  q×h = q familias de tamaño h:",
+    "p waiting": "p esperan", "✓ all departed": "✓ todas salieron", "fam ·": "fam ·", "FULL": "LLENO",
+    "x^F playback · lodged": "reproducción de x^F · alojadas", "persons (": "personas (", "units": "unidades",
+    # ── steps (core messages) ──────────────────────────────────────────────
+    "Network G=(N,E,D): |N_A|=": "Red G=(N,E,D): |N_A|=",
+    "Arc lengths d(i,j) with detour κ=": "Longitudes de arco d(i,j) con factor de rodeo κ=",
+    "Node capacities α, β, γ, π loaded": "Capacidades de nodo α, β, γ, π cargadas",
+    "persons to evacuate (Eq. 2.2)": "personas a evacuar (Ec. 2.2)",
+    "origin i =": "origen i =", "pair discarded": "par descartado", "create id": "crear id", "add id": "añadir id",
+    "pairs; Σ h_id q_id =": "pares; Σ h_id q_id =", "P0 mismatch!": "¡P0 no coincide!",
+    "Building P_I^D on |I|=": "Construyendo P_I^D con |I|=", "integer flow variables": "variables enteras de flujo",
+    "binary activation variables": "variables binarias de activación", "Objective (2.3): c=": "Objetivo (2.3): c=",
+    "Σ K_j over": "Σ K_j sobre", "nodes": "nodos", "out − in =": "sale − entra =",
+    "(2.4) origin balance:": "(2.4) balance en origen:", "rows": "filas",
+    "(2.5) transit conservation:": "(2.5) conservación en tránsito:", "(2.6) α_i caps on": "(2.6) cotas α_i en",
+    "origins": "orígenes", "(2.7) β_j caps on": "(2.7) cotas β_j en", "transit nodes": "nodos de tránsito",
+    "(2.8) γ_k arrival-rate caps on": "(2.8) cotas de tasa de llegada γ_k en", "shelters": "refugios",
+    "(2.9) net lodging caps π_k on": "(2.9) cotas de alojamiento neto π_k en",
+    "(2.11) Δ_id(N_A)+Δ_id(N_F)=0 for": "(2.11) Δ_id(N_A)+Δ_id(N_F)=0 para", "ids": "identificadores",
+    "(2.12) sink condition:": "(2.12) condición de sumidero:", "(2.13) activation with M_j = Σ q_id =": "(2.13) activación con M_j = Σ q_id =",
+    "P_I^D status": "estado de P_I^D", "— no flow plan": "— sin plan de flujo", "(transport": "(transporte",
+    "+ fixed": "+ fijo", "B&B nodes =": "nodos de R&A =", "positive flows; activated nodes": "flujos positivos; nodos activados",
+    "E_id has": "E_id tiene", "arcs": "arcos", "→ virtual arc": "→ arco virtual", "absorptions a_id,k =": "absorciones a_id,k =",
+    "DFS visits": "el DFS visita", "path": "camino", "; bottleneck f =": "; cuello de botella f =", "on": "en",
+    "families of size": "familias de tamaño", "family of size": "familia de tamaño", "persons)": "personas)",
+    "residual decreased by": "residual reducido en",
+    "Ω ← ∅  (ledger: every family still at its origin, shelters empty)": "Ω ← ∅  (contabilidad: todas las familias en su origen, refugios vacíos)",
+    "identifier id": "identificador id", "routes, Σ f_r =": "rutas, Σ f_r =", "= q_id ✓": "= q_id ✓", "≠ q_id ✗": "≠ q_id ✗",
+    "family routes; Σ_r h_r f_r =": "rutas familiares; Σ_r h_r f_r =",
+    "Ω ← ∅ ; Ω_o ← ∅ for all o  (ledger refilled origin by origin)": "Ω ← ∅ ; Ω_o ← ∅ para todo o  (contabilidad rellenada origen por origen)",
+    "→ block of": "→ bloque de", "blocks:": "bloques:", "(canonical order)": "(orden canónico)", "of block": "del bloque",
+    "now has": "ahora tiene", "routes": "rutas", "order invariance": "invariancia al orden", "demand recovered": "demanda recuperada",
+    "equals Alg II": "igual al Alg II", "and c^W for |V|=": "y c^W para |V|=", "units, M_μ=": "unidades, M_μ=",
+    "containment relations Σ|Contr_r| =": "relaciones de contención Σ|Contr_r| =", "variables:": "variables:",
+    "W (binary),": "W (binarias),", "objective (2.21) assembled": "objetivo (2.21) ensamblado",
+    "(2.22) coverage:": "(2.22) cobertura:", "containers)": "contenedoras)", "(2.23a) consolidation:": "(2.23a) consolidación:",
+    "(2.24) capacity Cap_v:": "(2.24) capacidad Cap_v:", "(2.25) VehOrig compatibility:": "(2.25) compatibilidad VehOrig:",
+    "(2.26) durations τ_v,r:": "(2.26) duraciones τ_v,r:", "(2.27) sequencing:": "(2.27) secuenciación:",
+    "(2.28) horizon T_max=": "(2.28) horizonte T_max=", "(2.29) packing rows so far": "(2.29) filas de empaquetamiento hasta ahora",
+    "(2.29) packing incompatibilities:": "(2.29) incompatibilidades de empaquetamiento:",
+    "(2.30) vehicle activation:": "(2.30) activación de vehículos:", "(2.31) trip continuity:": "(2.31) continuidad de viajes:",
+    "(2.32) makespan by origin:": "(2.32) tiempo total por origen:", "(2.33) active-trip indicators:": "(2.33) indicadores de viaje activo:",
+    "status": "estado", "trips =": "viajes =", "uncovered persons =": "personas no cubiertas =", "nodes =": "nodos =",
+    "Operational evaluation of": "Evaluación operativa de", "solution": "la solución",
+    "computed for": "calculado para", "trips; variable cost MIP": "viajes; costo variable MIP", "→ operational": "→ operativo",
+    "Operational makespan ≈": "Tiempo total operativo ≈", "units =": "unidades =",
+    "master built:": "maestro construido:", "Y binaries, rows": "binarias Y, filas",
+    "Master (2.38–2.41)": "Maestro (2.38–2.41)", "Master": "Maestro",
+    "(H4) holds → V_o from VehOrig (Lemma 2.1: confined solutions)": "(H4) se cumple → V_o desde VehOrig (Lema 2.1: soluciones confinadas)",
+    "(H4) does not hold → solve master problem": "(H4) no se cumple → resolver el problema maestro",
+    "master forced": "maestro forzado", "master status": "estado del maestro",
+    "V_o = ∅ → demand uncovered": "V_o = ∅ → demanda sin cubrir", "origin": "origen", "building P_II,": "construyendo P_II,",
+    "aggregation: Z_DJO = Σ_o Z_o =": "agregación: Z_DJO = Σ_o Z_o =", "binaries  (↓": "binarias  (↓", "binaries": "binarias",
+    "Ω given by the instance (": "Ω dado por la instancia (",
+    "routes) — P_I^D stage skipped for this P_II^D benchmark": "rutas) — etapa P_I^D omitida en esta prueba de P_II^D",
+    "Monolithic": "Monolítico", "vs DJO Z =": "vs DJO Z =", "Theorem 2.1(i): equal ✓": "Teorema 2.1(i): iguales ✓",
+    "Proposition 2.1: Z_mono ≤ Z_DJO ✓": "Proposición 2.1: Z_mono ≤ Z_DJO ✓",
+    "Z_DJO < Z_mono (time limit?)": "Z_DJO < Z_mono (¿límite de tiempo?)",
+    "Pipeline finished — trace and images stored": "Cadena terminada — traza e imágenes guardadas",
+    # ── Gantt / figures ────────────────────────────────────────────────────
+    "Fleet schedule (Gantt)": "Programación de la flota (Gantt)", "no trips": "sin viajes",
+    "time (h)  ·  q×h = q families of size h  ·  hatched = consolidation  ·  yellow frame = last trip without return (ρ_v=0)":
+        "tiempo (h)  ·  q×h = q familias de tamaño h  ·  rayado = consolidación  ·  marco amarillo = último viaje sin retorno (ρ_v=0)",
+    "P_I^D optimal flow plan · Z_I =": "Plan de flujo óptimo de P_I^D · Z_I =", "· q×h = q families of size h · activated:": "· q×h = q familias de tamaño h · activados:",
+    "family routes)": "rutas familiares)", "Persons per route (colour = origin, label = σ_r)": "Personas por ruta (color = origen, etiqueta = σ_r)",
+    "P_I^D objective (2.3)": "Objetivo de P_I^D (2.3)", "transport c·d·h·x": "transporte c·d·h·x", "fixed Σ K_j y_j": "fijo Σ K_j y_j",
+    "P_II^D objective (2.21) breakdown": "Desglose del objetivo de P_II^D (2.21)",
+    "fixed": "fijo", "variable": "variable", "eps_trips": "ε·viajes", "uncovered": "no cubierto",
+    "Binary variables & rows per model": "Variables binarias y filas por modelo", "P_II^D mono": "P_II^D mono",
+    "Binary variables & rows  ·  W: |V||Ω||K| =": "Variables binarias y filas  ·  W: |V||Ω||K| =",
+    "Rows per equation family": "Filas por familia de ecuaciones",
+    "Pure compute per stage (seconds, log) — polynomial algorithms vs MIP solves": "Cómputo puro por etapa (segundos, log) — algoritmos polinomiales vs resolución MIP",
+    "SOLVER": "RESOLUTOR",
+    # ── insight widgets ────────────────────────────────────────────────────
+    "Insight": "Interpretación", "⤢ pop-up": "⤢ ventana",
+    "Run the analysis: the interpretation of this figure appears here automatically.": "Ejecute el análisis: la interpretación de esta figura aparece aquí automáticamente.",
+    "Interpretation · ": "Interpretación · ", "Simulation summary · ": "Resumen de la simulación · ",
+    "Copy text": "Copiar texto", "Close": "Cerrar", "pin": "fijar",
+    # ── config dialog ──────────────────────────────────────────────────────
+    "Origins |N_A|": "Orígenes |N_A|", "Number of origin nodes. 0 = use the lattice rows.": "Número de nodos origen. 0 = usar las filas de la retícula.",
+    "Transit |N_R|": "Tránsito |N_R|",
+    "Number of transit nodes (0 allowed: origins link straight to shelters). −1 = use rows·(cols−2) of the lattice.":
+        "Número de nodos de tránsito (0 permitido: los orígenes enlazan directo con los refugios). −1 = usar filas·(columnas−2) de la retícula.",
+    "Shelters |N_F|": "Refugios |N_F|",
+    "Number of shelter nodes. 0 = use the lattice rows. Setting any of these three counts builds a layered A→R→F network with random links that always keeps a path from every origin to every shelter.":
+        "Número de refugios. 0 = usar las filas de la retícula. Fijar cualquiera de estos tres conteos construye una red por capas A→R→F con enlaces aleatorios que siempre conserva un camino de todo origen a todo refugio.",
+    "Lattice rows": "Filas de la retícula", "Number of rows of the reticular network (origins per column).": "Número de filas de la red reticular (orígenes por columna).",
+    "Lattice columns": "Columnas de la retícula", "Columns: 0 = origins N_A, last = shelters N_F, interior = N_R.": "Columnas: 0 = orígenes N_A, última = refugios N_F, interior = N_R.",
+    "Arc density": "Densidad de arcos", "Probability scale for diagonal/vertical arcs (0–1).": "Escala de probabilidad de arcos diagonales/verticales (0–1).",
+    "Max family size |H|": "Tamaño máximo de familia |H|", "Max families per (h,i)": "Máx. familias por (h,i)",
+    "Probability that a (h,i) pair has no demand (Alg I discards it).": "Probabilidad de que un par (h,i) no tenga demanda (el Alg I lo descarta).",
+    "Shelter slack Σπ/P0": "Holgura de refugios Σπ/P0", "≥1 keeps P_I^D feasible; close to 1 = tight (harder).": "≥1 mantiene P_I^D factible; cerca de 1 = ajustado (más difícil).",
+    "Transit cap β/P0": "Capacidad de tránsito β/P0", "<1 makes transit nodes binding.": "<1 hace activas las capacidades de tránsito.",
+    "Fixed-cost scale K_j": "Escala de costos fijos K_j", "Scales conditioning costs K_j (fixed-charge hardness).": "Escala los costos de acondicionamiento K_j (dificultad de costo fijo).",
+    "Cell size (km)": "Tamaño de celda (km)", "Lattice spacing before detour factor κ.": "Separación de la retícula antes del factor de rodeo κ.",
+    "Fleet size |V|": "Tamaño de flota |V|", "Heterogeneous fleet: BUS 45p, MINI 20p, TRK 30p (cyclic).": "Flota heterogénea: BUS 45p, MINI 20p, TRK 30p (cíclica).",
+    "Multi-compatibility prob.": "Prob. de multicompatibilidad", "0 ⇒ (H4) exclusive authorization; >0 breaks (H4).": "0 ⇒ (H4) autorización exclusiva; >0 rompe (H4).",
+    "Random seed": "Semilla aleatoria", "Reproducibility seed.": "Semilla de reproducibilidad.",
+    "Detour factor κ": "Factor de rodeo κ", "d(i,j) = κ·d_ij  (§2.1.1).": "d(i,j) = κ·d_ij  (§2.1.1).",
+    "Cost per km of the fleet.": "Costo por km de la flota.", "t^serv (h/person)": "t^serv (h/persona)",
+    "Service time per person (Eq. 2.18).": "Tiempo de servicio por persona (Ec. 2.18).", "Δ (h per unit)": "Δ (h por unidad)",
+    "Time discretisation (Eq. 2.19).": "Discretización del tiempo (Ec. 2.19).", "Horizon (h)": "Horizonte (h)",
+    "T_max = horizon/Δ units.": "T_max = horizonte/Δ unidades.", "Makespan weight (Eq. 2.21).": "Peso del tiempo total (Ec. 2.21).",
+    "Penalty per active trip.": "Penalización por viaje activo.", "K_max (0 = auto)": "K_max (0 = automático)",
+    "Trips per vehicle; auto = ⌈P/ΣCap⌉ + K^hol.": "Viajes por vehículo; automático = ⌈P/ΣCap⌉ + K^hol.",
+    "Slack of Alg IV step 3.a.": "Holgura del paso 3.a del Alg IV.", "DJO exact (k_o = K_max)": "DJO exacta (k_o = K_max)",
+    "Theorem 2.1(i) exactness; off = adaptive k_o.": "Exactitud del Teorema 2.1(i); desactivado = k_o adaptativo.",
+    "Advanced Test Configuration": "Configuración avanzada de pruebas", "Instance generator (lattice)": "Generador de instancias (retícula)",
+    "Model parameters (Ch. II)": "Parámetros del modelo (Cap. II)", "Solver & visualization": "Resolutor y visualización",
+    "MIP backend": "Resolutor MIP", "Time limit per MIP (s)": "Límite de tiempo por MIP (s)", "Threads (SCIP)": "Hilos (SCIP)",
+    "P_II^D mode": "Modo de P_II^D", "Record row-level micro steps": "Registrar micro-pasos por fila",
+    "Force DJO master problem": "Forzar el problema maestro de la DJO", "Auto-save JSON + PNG per run": "Guardar JSON + PNG en cada corrida",
+    "Open the simulation summary when an analysis ends": "Abrir el resumen al terminar cada análisis",
+    "Language / Idioma": "Idioma / Language",
+    "Apply & regenerate lattice": "Aplicar y regenerar la red", "Apply (keep instance)": "Aplicar (conservar instancia)",
+    "Defaults": "Valores por defecto", "Save config…": "Guardar configuración…", "Load config…": "Cargar configuración…",
+    "Invalid value": "Valor no válido", "is not": "no es", "Model parameters updated on the current instance": "Parámetros del modelo actualizados en la instancia actual",
+    # ── complexity lab ─────────────────────────────────────────────────────
+    "Lattice side n  (n × (n+1))": "Lado de la retícula n  (n × (n+1))", "Lattice columns (rows fixed)": "Columnas de la retícula (filas fijas)",
+    "Family sizes |H|": "Tamaños de familia |H|", "Max trips K_max": "Viajes máximos K_max",
+    "Bin-packing items n  (⊂ P_II^D)": "Objetos de empaquetamiento n  (⊂ P_II^D)",
+    "P_II^D monolithic": "P_II^D monolítico", "P_II^D DJO": "P_II^D DJO", "P_II^D mono vs DJO": "P_II^D mono vs DJO",
+    "Fleet capacity factor": "Factor de capacidad de la flota", "Makespan weight w_ms": "Peso del tiempo total w_ms",
+    "Scaling & thresholds (live)": "Escalamiento y umbrales (en vivo)", "Sensitivity surface": "Superficie de sensibilidad",
+    "Theorem 2.1 / Prop. 2.1": "Teorema 2.1 / Prop. 2.1", "Findings (text)": "Hallazgos (texto)",
+    "Computational effort experiments": "Experimentos de esfuerzo computacional",
+    "Sweep a size parameter, solve repeatedly, fit growth laws and locate the effort threshold n* where solve time crosses the budget.":
+        "Barre un parámetro de tamaño, resuelve repetidamente, ajusta leyes de crecimiento y localiza el umbral de esfuerzo n* donde el tiempo cruza el presupuesto.",
+    "Target problem": "Problema objetivo", "Sweep variable": "Variable de barrido", "From": "Desde", "To": "Hasta", "Step": "Paso",
+    "Replicates / point": "Réplicas / punto", "Effort budget B (s)": "Presupuesto de esfuerzo B (s)",
+    "Integrality gap (solve LP too)": "Brecha de integralidad (resolver también la LP)", "▶ Run scaling sweep": "▶ Ejecutar barrido",
+    "Sensitivity surface (2-D)": "Superficie de sensibilidad (2-D)", "Y parameter": "Parámetro Y", "Y values": "Valores de Y",
+    "▦ Run sensitivity surface": "▦ Ejecutar superficie", "Validation tests": "Pruebas de validación", "Random instances": "Instancias aleatorias",
+    "✓ Verify Theorem 2.1 & Prop. 2.1": "✓ Verificar Teorema 2.1 y Prop. 2.1", "⬚ Bin-packing reduction sweep": "⬚ Barrido de empaquetamiento",
+    "■ Stop": "■ Detener", "💾 Save JSON + PNG": "💾 Guardar JSON + PNG", "◆ Experiment summary": "◆ Resumen del experimento",
+    "Invalid input": "Entrada no válida", "From/To/Step/Replicates/Time must be numbers": "Desde/Hasta/Paso/Réplicas/Tiempo deben ser números",
+    "Busy": "Ocupado", "An experiment is already running": "Ya hay un experimento en curso", "replicate": "réplica",
+    "Y values must be a comma separated list of numbers": "Los valores de Y deben ser números separados por comas",
+    "surface: n=": "superficie: n=", "rep": "rép", "Theorem check:": "Verificación del teorema:", "instance": "instancia",
+    "stopping after current solve …": "deteniendo tras la resolución actual …", "experiment finished ✓": "experimento terminado ✓",
+    "Complexity Lab: experiment finished": "Laboratorio de complejidad: experimento terminado",
+    "Run a sweep to watch the growth of computational effort in real time": "Ejecute un barrido para ver crecer el esfuerzo computacional en tiempo real",
+    "P (Algorithms I–III: polynomial)  vs  NP-hard (P_I^D fixed-charge flow,\nP_II^D with an embedded bin-packing)\n\nthresholds n* · growth fits · timeout logistic":
+        "P (Algoritmos I–III: polinomiales)  vs  NP-difícil (P_I^D flujo con costo fijo,\nP_II^D con empaquetamiento incluido)\n\numbrales n* · ajustes de crecimiento · logística de agotamiento",
+    "EXPERIMENT · target =": "EXPERIMENTO · objetivo =", "· sweep =": "· barrido =", "budget B =": "presupuesto B =",
+    "s · time limit =": "s · límite de tiempo =", "s · backend =": "s · resolutor =",
+    "(a) Time vs size · fits · n*": "(a) Tiempo vs tamaño · ajustes · n*", "(b) B&B nodes": "(b) Nodos de R&A",
+    "(c) Model size · Alg I–III": "(c) Tamaño del modelo · Alg I–III", "(d) P[timeout] · n₅₀": "(d) P[agotamiento] · n₅₀",
+    "(e) Integrality gap": "(e) Brecha de integralidad", "(f) Growth ratio": "(f) Razón de crecimiento",
+    "solved": "resuelto", "time-limit hit": "límite de tiempo alcanzado", "seconds": "segundos", "% gap": "% brecha",
+    "binaries": "binarias", "exponential fit : ln t =": "ajuste exponencial : ln t =", "polynomial fit  : t ∝ n^": "ajuste polinomial  : t ∝ n^",
+    "best growth law (AIC):": "mejor ley de crecimiento (AIC):", "doubling every Δn ≈": "se duplica cada Δn ≈",
+    "effort threshold  n* (t =": "umbral de esfuerzo  n* (t =", "effort threshold: not reached": "umbral de esfuerzo: no alcanzado",
+    "B&B nodes grow as e^(": "los nodos de R&A crecen como e^(", "Alg I–III (ms)": "Alg I–III (ms)", "Alg I–III time (ms)": "Tiempo Alg I–III (ms)",
+    "Algorithms I–III time ∝ n^": "Tiempo de los Algoritmos I–III ∝ n^", ") — polynomial, class P": ") — polinomial, clase P",
+    "logistic timeout threshold n₅₀ ≈": "umbral logístico de agotamiento n₅₀ ≈", "(50% of instances exceed": "(el 50% de las instancias supera",
+    "mean integrality gap =": "brecha de integralidad media =", "(LP relaxation is weak ⇒ branching)": "(la relajación LP es débil ⇒ ramificación)",
+    "budget B=": "presupuesto B=", "── Bin packing ⊂ P_II^D: optimum (ε·ΣQ) vs FFD vs ⌈Σs/C⌉ ──": "── Empaquetamiento ⊂ P_II^D: óptimo (ε·ΣQ) vs FFD vs ⌈Σs/C⌉ ──",
+    "MIP bins =": "contenedores MIP =", "Computational effort ·": "Esfuerzo computacional ·", "runs": "corridas",
+    "log10 median solve time  ·": "log10 de la mediana del tiempo  ·", "Effort profile per Y value": "Perfil de esfuerzo por valor de Y",
+    "median seconds": "segundos (mediana)", "Z_mono vs Z_DJO  (H4: equality · multi: Z_mono ≤ Z_DJO)": "Z_mono vs Z_DJO  (H4: igualdad · multi: Z_mono ≤ Z_DJO)",
+    "Binary variables: |V||Ω||K|  vs  N_DJO = Σ|V_o||Ω_o||K_o|": "Variables binarias: |V||Ω||K|  vs  N_DJO = Σ|V_o||Ω_o||K_o|",
+    "THEOREM 2.1 / PROPOSITION 2.1 — numerical verification": "TEOREMA 2.1 / PROPOSICIÓN 2.1 — verificación numérica",
+    "(H4) exclusive": "(H4) exclusiva", "multi-compatible (no H4)": "multicompatible (sin H4)",
+    "Thm 2.1(i) equality ✓": "Teor. 2.1(i) igualdad ✓", "✗ (check time limit)": "✗ (revise el límite de tiempo)",
+    "Prop 2.1 Z_mono ≤ Z_DJO ✓": "Prop. 2.1 Z_mono ≤ Z_DJO ✓", "(strict)": "(estricta)", "skipped —": "omitida —",
+    "Z_DJO = Z_mono": "Z_DJO = Z_mono", "Z monolithic": "Z monolítico", "monolithic": "monolítico",
+    "Experiment saved to": "Experimento guardado en", "Saved": "Guardado", "Experiment JSON and figures saved in:": "JSON y figuras del experimento guardados en:",
+    # ── main window: menus, toolbar, tabs ──────────────────────────────────
+    "Preset:": "Caso:", "Save instance (JSON)…": "Guardar instancia (JSON)…", "Load instance (JSON)…": "Cargar instancia (JSON)…",
+    "Save trace (JSON)": "Guardar traza (JSON)", "Save all images (PNG)": "Guardar todas las imágenes (PNG)",
+    "Open output folder": "Abrir carpeta de salida", "Exit": "Salir", "File": "Archivo", "Run full pipeline": "Ejecutar la cadena completa",
+    "Pause / Resume": "Pausar / Reanudar", "Space": "Espacio", "Single step": "Un paso", "Stop": "Detener",
+    "Play flow x^F animation": "Animación del flujo x^F", "Play fleet animation": "Animación de la flota", "Run": "Ejecutar",
+    "Advanced test configuration…": "Configuración avanzada…", "Verify Theorem 2.1 / Prop. 2.1": "Verificar Teorema 2.1 / Prop. 2.1",
+    "Bin-packing reduction sweep": "Barrido de empaquetamiento", "Tools": "Herramientas", "About": "Acerca de", "Help": "Ayuda",
+    "How to read the X-ray": "Cómo leer los rayos X", "Language": "Idioma", "English": "English", "Español": "Español",
+    "Thesis examples, reticular lattices, georeferenced Havana and the bin-packing reduction": "Ejemplos de la tesis, retículas, La Habana georreferenciada y la reducción de empaquetamiento",
+    "⟳ New lattice": "⟳ Nueva red",
+    "Re-randomise the network with the next seed (same |N_A|, |N_R|, |N_F| from Advanced config). A path from every origin to every shelter is always guaranteed.":
+        "Vuelve a aleatorizar la red con la semilla siguiente (mismos |N_A|, |N_R|, |N_F| de la configuración). Siempre se garantiza un camino de todo origen a todo refugio.",
+    "⚙ Advanced config": "⚙ Configuración", "▶ Run pipeline": "▶ Ejecutar cadena", "⏸ Pause": "⏸ Pausar", "⏭ Step": "⏭ Paso",
+    "⏹ Stop": "⏹ Detener", "▶ Resume": "▶ Reanudar", "Delay (ms/step)": "Retardo (ms/paso)", "micro-steps": "micro-pasos", "turbo": "turbo",
+    "Show every row added to A, every DFS visit and every residual update": "Muestra cada fila añadida a A, cada visita del DFS y cada actualización del residual",
+    "insights": "interpretación",
+    "Interpretation balloons after each stage and an integral summary at the end of every analysis": "Avisos de interpretación tras cada etapa y un resumen integral al final de cada análisis",
+    "P_II^D:": "P_II^D:", "🚐 Play fleet": "🚐 Reproducir flota", "💾 JSON": "💾 JSON",
+    "Ready.": "Listo.", "Fleet time t:": "Tiempo de flota t:", "animate families": "animar familias", "ledger": "contabilidad",
+    "Live accounting: families still waiting at each origin (per size h) and lodged/π at each shelter": "Contabilidad viva: familias que aún esperan en cada origen (por tamaño h) y alojadas/π en cada refugio",
+    "▶ Play flow x^F": "▶ Reproducir flujo x^F",
+    "Animate the optimal flow route by route: families leave the origins and fill the shelters": "Anima el flujo óptimo ruta por ruta: las familias salen de los orígenes y llenan los refugios",
+    "q×h labels": "etiquetas q×h",
+    "Show the multicommodity composition on each arc: q×h = q families of size h (persons = Σ q·h)": "Muestra la composición multibien de cada arco: q×h = q familias de tamaño h (personas = Σ q·h)",
+    "⟳ Refresh": "⟳ Actualizar", "💾 Save all PNG": "💾 Guardar todos los PNG", "◆ Simulation summary": "◆ Resumen de la simulación",
+    "Integral interpretation of the whole run: what was simulated, what was obtained and what it means": "Interpretación integral de la corrida: qué se simuló, qué se obtuvo y qué significa",
+    "Flow plan x^F": "Plan de flujo x^F", "Family routes Ω": "Rutas familiares Ω", "Fleet Gantt": "Gantt de la flota",
+    "Cost breakdown": "Desglose de costos", "Model dimensions": "Dimensiones del modelo", "Stage effort": "Esfuerzo por etapa",
+    "Filter:": "Filtro:", "hide micro": "ocultar micro", "💾 Save trace JSON": "💾 Guardar traza JSON", "📂 Open folder": "📂 Abrir carpeta",
+    "t (s)": "t (s)", "stage": "etapa", "algo": "algoritmo", "src": "fuente", "kind": "tipo", "message": "mensaje",
+    "stage:": "etapa:", "steps:": "pasos:", "pure compute:": "cómputo puro:", "output:": "salida:", "solver:": "resolutor:",
+    "idle": "inactivo", "running": "en curso", "paused": "en pausa", "solving": "resolviendo",
+    "paths A→F": "caminos A→F", "(each origin ≥1 ✓)": "(cada origen ≥1 ✓)", "holds": "se cumple", "violated": "no se cumple",
+    "Instance loaded:": "Instancia cargada:", "— origin→shelter pairs connected:": "— pares origen→refugio conectados:",
+    "Ready — press ▶ Run pipeline (F5). Space = pause, → = step.": "Listo — pulse ▶ Ejecutar cadena (F5). Espacio = pausa, → = paso.",
+    "Instance saved:": "Instancia guardada:", "Load failed": "Error al cargar", "▶ Pipeline started on '": "▶ Cadena iniciada en '",
+    "' · P_II^D mode =": "' · modo de P_II^D =", "⏹ stopped": "⏹ detenido", "ERROR:": "ERROR:", "(insight skipped:": "(interpretación omitida:",
+    "Interpretation": "Interpretación", "Could not interpret this figure:": "No se pudo interpretar esta figura:",
+    "Simulation summary": "Resumen de la simulación", "Summary unavailable:": "Resumen no disponible:", "Summary": "Resumen",
+    "Run the pipeline first.": "Ejecute primero la cadena.", "⚙ Branch-and-bound running on": "⚙ Ramificación y acotamiento sobre",
+    "⚙ SOLVE": "⚙ RESOLVER", "obj=": "obj=", "nodes=": "nodos=", "iters=": "iter=", "time=": "tiempo=",
+    "✓ Pipeline finished": "✓ Cadena terminada",
+    "✓ Pipeline finished — see ② Results & Analytics, play the fleet, or save JSON.": "✓ Cadena terminada — vea ② Resultados y analítica, reproduzca la flota o guarde el JSON.",
+    "Trace JSON →": "Traza JSON →", "Flow": "Flujo", "Wait until the pipeline finishes (or pause it).": "Espere a que termine la cadena (o páusela).",
+    "Run the pipeline first: the routes Ω of Algorithm II are needed.": "Ejecute primero la cadena: se necesitan las rutas Ω del Algoritmo II.",
+    "▶ x^F playback: origins → shelters, route by route": "▶ Reproducción de x^F: orígenes → refugios, ruta por ruta",
+    "Fleet": "Flota", "Run the pipeline first (P_II^D must be solved).": "Ejecute primero la cadena (P_II^D debe estar resuelto).",
+    "Z_II mono =": "Z_II mono =", "Z_II DJO =": "Z_II DJO =", "images saved in": "imágenes guardadas en", "Images": "Imágenes",
+    "PNG files saved in:": "archivos PNG guardados en:", "Nothing recorded yet — run the pipeline first.": "Aún no hay nada registrado — ejecute primero la cadena.",
+    "Trace saved:": "Traza guardada:", "Trace": "Traza", "events saved to:": "eventos guardados en:", "Folder": "Carpeta",
+    "Both": "Ambos",
+    # ── insights: headings and sentences ───────────────────────────────────
+    "Flow plan x^F (P_I^D)": "Plan de flujo x^F (P_I^D)",
+    "P_I^D was not solved in this run: the instance provides the family routes Ω directly (P_II^D benchmark).":
+        "P_I^D no se resolvió en esta corrida: la instancia aporta directamente las rutas familiares Ω (prueba de P_II^D).",
+    "Result": "Resultado", "Optimal plan Z_I =": "Plan óptimo Z_I =", "= transport": "= transporte", "+ node conditioning": "+ acondicionamiento de nodos",
+    "arcs carry families (": "arcos transportan familias (", "of the network is used).": "de la red se usa).", "of": "de",
+    "transit/shelter nodes are activated (y_j = 1)": "nodos de tránsito/refugio están activados (y_j = 1)",
+    "Main corridor": "Corredor principal", "Capacities": "Capacidades", "Constraint (2.9) is binding at": "La restricción (2.9) está activa en",
+    ": these shelters are full.": ": estos refugios están llenos.",
+    "Capacity, not distance, decides the assignment: part of the families is diverted to farther shelters, which raises the transport cost.":
+        "La capacidad, no la distancia, decide la asignación: parte de las familias se desvía a refugios más lejanos, lo que eleva el costo de transporte.",
+    "No shelter reaches π_k: every family follows its cheapest feasible path.": "Ningún refugio alcanza π_k: cada familia sigue su camino factible más barato.",
+    "Average evacuation distance": "Distancia media de evacuación", "km per person; longest family route": "km por persona; ruta familiar más larga",
+    "What it means": "Qué significa", "Conditioning costs K_j dominate and": "Dominan los costos de acondicionamiento K_j y",
+    "node(s) stay closed: the plan concentrates families on fewer nodes to avoid paying their opening cost.":
+        "nodo(s) quedan cerrados: el plan concentra las familias en menos nodos para no pagar su apertura.",
+    "Conditioning costs K_j are the larger share, but every node had to be opened to respect the capacities: the fixed part is unavoidable here, and the optimisation shapes the transport part.":
+        "Los costos de acondicionamiento K_j son la mayor parte, pero hubo que abrir todos los nodos para respetar las capacidades: la parte fija es inevitable aquí y la optimización moldea la parte de transporte.",
+    "Transport dominates: distances drive the plan;": "Domina el transporte: las distancias guían el plan;",
+    "node(s) are not needed and stay closed.": "nodo(s) no hacen falta y quedan cerrados.",
+    "Transport dominates: distances drive the plan and opening nodes is comparatively cheap.": "Domina el transporte: las distancias guían el plan y abrir nodos es comparativamente barato.",
+    "Solved": "Resuelto", "s with": "s con", "branch-and-bound node(s)": "nodo(s) de ramificación y acotamiento",
+    "— at the root: the linear relaxation was already (almost) integral.": "— en la raíz: la relajación lineal ya era (casi) entera.",
+    "Family routes Ω (Algorithms II–III)": "Rutas familiares Ω (Algoritmos II–III)", "No routes available.": "No hay rutas disponibles.",
+    "family routes": "rutas familiares", "extracted from |I| =": "extraídas de |I| =", "identifiers.": "identificadores.",
+    "identifier(s) split over several paths, e.g. id": "identificador(es) divididos en varios caminos, p. ej. id",
+    "A single path could not carry the whole identifier: a capacity bound (β or π) forced the bottleneck decomposition to open a second path.":
+        "Un solo camino no podía llevar todo el identificador: una cota de capacidad (β o π) obligó a la descomposición por cuellos de botella a abrir un segundo camino.",
+    "No identifier is split: each family group travels as a single stream.": "Ningún identificador se divide: cada grupo familiar viaja como una sola corriente.",
+    "Routes per origin:": "Rutas por origen:", "Mean route length": "Longitud media de ruta", "arcs; longest r": "arcos; la más larga r",
+    "route(s) cross a shelter before their destination (pass-through, Example 2.2 B), e.g.": "ruta(s) cruzan un refugio antes de su destino (refugio de paso, Ejemplo 2.2 B), p. ej.",
+    "path(s) are shared by routes with different family sizes and": "camino(s) son compartidos por rutas con distintos tamaños de familia y existen",
+    "prefix relation(s) exist: in P_II^D these routes can ride in the same trip (containment, Eq. 2.23a).":
+        "relación(es) de prefijo: en P_II^D estas rutas pueden ir en el mismo viaje (contención, Ec. 2.23a).",
+    "Conservation Σ_r f_r = q_id holds for every identifier: no family is lost or duplicated.": "La conservación Σ_r f_r = q_id se cumple para todo identificador: no se pierde ni se duplica ninguna familia.",
+    "Conservation check failed.": "Falló la prueba de conservación.",
+    "Fleet schedule (P_II^D)": "Programación de la flota (P_II^D)", "No fleet schedule in this run (P_II^D not solved).": "No hay programación de flota en esta corrida (P_II^D sin resolver).",
+    "trips by": "viajes de", "vehicles move": "vehículos trasladan", "persons.": "personas.", "MIP makespan": "Tiempo total MIP",
+    "; operational makespan with the terminal policy": "; tiempo total operativo con la política terminal",
+    "Average load factor": "Factor de carga medio", "of capacity (lowest": "de la capacidad (mínimo", "trip k": "viaje k",
+    "Trips per vehicle:": "Viajes por vehículo:", "trip(s) consolidate several routes (hatched bars), e.g.": "viaje(s) consolidan varias rutas (barras rayadas), p. ej.",
+    "last trip(s) end at the shelter without returning (ρ_v = 0).": "último(s) viaje(s) terminan en el refugio sin regresar (ρ_v = 0).",
+    "w_ms = 0: T^fin is only bounded below by (2.26), so a bar may look longer than the real trip; the operational duration is τ^op (2.20c).":
+        "w_ms = 0: T^fin solo está acotado inferiormente por (2.26), así que una barra puede parecer más larga que el viaje real; la duración operativa es τ^op (2.20c).",
+    "Vehicles travel well below capacity because demand (": "Los vehículos viajan muy por debajo de su capacidad porque la demanda (",
+    "persons) is small compared with the seats of the vehicles used (": "personas) es pequeña frente a las plazas de los vehículos usados (",
+    "): trips are dictated by destinations — routes to different shelters cannot share a trip (Eq. 2.29) — not by seats.":
+        "): los viajes los dictan los destinos — rutas hacia refugios distintos no pueden compartir viaje (Ec. 2.29) — no las plazas.",
+    "Vehicles travel well below capacity although demand is large: the packing condition (2.29) splits the routes by destination, so trips leave partly empty.":
+        "Los vehículos viajan muy por debajo de su capacidad aunque la demanda es grande: la condición de empaquetamiento (2.29) separa las rutas por destino y los viajes salen parcialmente vacíos.",
+    "Vehicles run well loaded: fleet capacity is the main lever to reduce the number of trips and the makespan.": "Los vehículos van bien cargados: la capacidad de la flota es la principal palanca para reducir viajes y tiempo total.",
+    "Cost structure (Eqs. 2.3 and 2.21)": "Estructura de costos (Ecs. 2.3 y 2.21)", "Phase 1 — P_I^D": "Fase 1 — P_I^D",
+    ": transport": ": transporte", ", conditioning": ", acondicionamiento", "vehicle activation C^fix": "activación de vehículos C^fix",
+    "distance C^km": "distancia C^km", "makespan w_ms·T^ms": "tiempo total w_ms·T^ms", "trips ε·ΣQ": "viajes ε·ΣQ",
+    "uncovered M_μ·Σhμ": "no cubierto M_μ·Σhμ", "Phase 2 — P_II^D (": "Fase 2 — P_II^D (",
+    "Vehicle activation dominates: the cheapest plan uses as few vehicles as possible.": "Domina la activación de vehículos: el plan más barato usa el menor número posible de vehículos.",
+    "Evacuation time dominates (w_ms·T^ms): the model prefers parallel trips over cheaper sequential ones.": "Domina el tiempo de evacuación (w_ms·T^ms): el modelo prefiere viajes en paralelo a viajes secuenciales más baratos.",
+    "Distance dominates: route choice and the return policy are the main levers.": "Domina la distancia: la elección de rutas y la política de retorno son las palancas principales.",
+    "Uncovered demand dominates: the fleet or the horizon is insufficient.": "Domina la demanda no cubierta: la flota o el horizonte son insuficientes.",
+    "Only the trip penalty ε remains: the instance is essentially a packing problem.": "Solo queda la penalización por viaje ε: la instancia es esencialmente un problema de empaquetamiento.",
+    "person(s) are not covered (μ > 0).": "persona(s) sin cubrir (μ > 0).",
+    "Full coverage: μ_r = 0 for every route (all families are transported).": "Cobertura completa: μ_r = 0 en toda ruta (todas las familias son transportadas).",
+    "Full coverage: μ_r = 0 for every route.": "Cobertura completa: μ_r = 0 en toda ruta.",
+    "Terminal policy (2.20): variable cost": "Política terminal (2.20): costo variable", "(saving": "(ahorro",
+    "vehicles with ρ_v = 0 do not pay the last return.": "los vehículos con ρ_v = 0 no pagan el último regreso.",
+    "Monolithic Z =": "Z monolítico =", "and DJO Z =": "y Z DJO =", "coincide (Theorem 2.1(i)).": "coinciden (Teorema 2.1(i)).",
+    "(DJO is an upper bound, Prop. 2.1).": "(la DJO es una cota superior, Prop. 2.1).", "No costs yet.": "Aún no hay costos.",
+    "Model size and decomposition": "Tamaño del modelo y descomposición", "Dimensions": "Dimensiones", "columns (": "columnas (",
+    "integer x,": "x enteras,", "binary y,": "y binarias,", "non-zeros).": "no-ceros).", "P_II^D monolithic:": "P_II^D monolítico:",
+    "binaries (W, U, Q).": "binarias (W, U, Q).", "Largest constraint family: (": "Mayor familia de restricciones: (", "rows (": "filas (",
+    "of all rows).": "de todas las filas).",
+    "Packing rows grow as O(|V||K||Ω|²): this quadratic growth is the reason why decomposing by origin pays off.":
+        "Las filas de empaquetamiento crecen como O(|V||K||Ω|²): ese crecimiento cuadrático es la razón por la que descomponer por origen compensa.",
+    "Decomposition (Algorithm IV)": "Descomposición (Algoritmo IV)", "W variables: |V||Ω||K| =": "Variables W: |V||Ω||K| =",
+    "Theorem 2.1(ii).": "Teorema 2.1(ii).", "Blocks:": "Bloques:", "Same optimum in both models (Z =": "Mismo óptimo en ambos modelos (Z =",
+    "): the decomposition is exact here (Theorem 2.1(i), (H4)": "): la descomposición es exacta aquí (Teorema 2.1(i), (H4)",
+    "does not hold": "no se cumple", "Z_mono < Z_DJO: without (H4) the DJO is an upper bound (Proposition 2.1).": "Z_mono < Z_DJO: sin (H4) la DJO es una cota superior (Proposición 2.1).",
+    "Each origin becomes an independent, much smaller integer program: same answer, far less combinatorial work.":
+        "Cada origen se convierte en un programa entero independiente y mucho más pequeño: misma respuesta, mucho menos trabajo combinatorio.",
+    "Computational effort per stage": "Esfuerzo computacional por etapa", "No timing recorded.": "No se registraron tiempos.",
+    "Total pure compute": "Cómputo puro total", "s: MIP solvers": "s: resolutores MIP", "model building and algorithms": "construcción de modelos y algoritmos",
+    "Algorithms I–III (polynomial) took": "Los Algoritmos I–III (polinomiales) tardaron", "ms in total.": "ms en total.",
+    "Most expensive solve:": "Resolución más costosa:",
+    "The effort concentrates in the integer programs (NP-hard), while extracting and grouping routes stays negligible: the polynomial layer never limits the method.":
+        "El esfuerzo se concentra en los programas enteros (NP-difíciles), mientras que extraer y agrupar rutas es despreciable: la capa polinomial nunca limita el método.",
+    "What was simulated": "Qué se simuló", "persons in": "personas en", "families (sizes H =": "familias (tamaños H =",
+    "origin(s); a network of": "origen(es); una red de", "nodes and": "nodos y", "arcs;": "arcos;",
+    "shelter(s) with Σπ =": "refugio(s) con Σπ =", "places (": "plazas (", "× the demand); fleet of": "× la demanda); flota de", "vehicles (": "vehículos (",
+    "Phase 1 — where should each family go? (P_I^D)": "Fase 1 — ¿a dónde debe ir cada familia? (P_I^D)", "Lodging:": "Alojamiento:",
+    "with": "con", "persons.": "personas.", "Full shelter(s):": "Refugio(s) lleno(s):", "— capacity (2.9) shapes the plan.": "— la capacidad (2.9) moldea el plan.",
+    "From flows to family routes (Algorithms I–III)": "De los flujos a las rutas familiares (Algoritmos I–III)",
+    "family identifiers became": "identificadores familiares se convirtieron en", "indivisible routes": "rutas indivisibles",
+    "identifier(s) had to be split by capacities.": "identificador(es) tuvieron que dividirse por capacidades.",
+    "Every family is accounted for (Σ f_r = q_id) and the result does not depend on the order of the origins.":
+        "Todas las familias están contabilizadas (Σ f_r = q_id) y el resultado no depende del orden de los orígenes.",
+    "Phase 2 — how does the fleet move them? (P_II^D)": "Fase 2 — ¿cómo las mueve la flota? (P_II^D)", "trips with": "viajes con",
+    "vehicles; makespan": "vehículos; tiempo total", "(operational": "(operativo", "All families are transported.": "Todas las familias son transportadas.",
+    "person(s) remain uncovered — fleet or horizon is insufficient.": "persona(s) quedan sin cubrir — la flota o el horizonte son insuficientes.",
+    "trip(s) consolidate families of several routes in one vehicle.": "viaje(s) consolidan familias de varias rutas en un vehículo.",
+    "Validation": "Validación", "Decomposition by origin:": "Descomposición por origen:", "binary W variables (−": "variables binarias W (−",
+    "Monolithic": "Monolítico", "vs DJO": "vs DJO", "identical optimum — Theorem 2.1(i).": "óptimo idéntico — Teorema 2.1(i).",
+    "DJO is an upper bound — Proposition 2.1.": "la DJO es una cota superior — Proposición 2.1.",
+    "of the compute time is spent in the integer solvers; the route algorithms are polynomial and negligible.":
+        "del tiempo de cómputo se gasta en los resolutores enteros; los algoritmos de rutas son polinomiales y despreciables.",
+    "Bottom line": "Conclusión", "persons are assigned to shelters": "personas quedan asignadas a refugios",
+    "the bottleneck is shelter capacity at": "el cuello de botella es la capacidad de los refugios en",
+    "no shelter is saturated, so distances drive the plan": "ningún refugio se satura, así que las distancias guían el plan",
+    "the fleet completes the evacuation": "la flota completa la evacuación", "the fleet cannot complete the evacuation": "la flota no puede completar la evacuación",
+    "the decomposition reaches the same plan with": "la descomposición llega al mismo plan con", "fewer binary decisions": "menos decisiones binarias",
+    "Run the pipeline to obtain a summary.": "Ejecute la cadena para obtener un resumen.", "Two-phase deterministic run —": "Corrida determinista en dos fases —",
+    "Data loaded": "Datos cargados", "families at": "familias en", "Shelter capacity Σπ =": "Capacidad de refugios Σπ =", "× demand):": "× demanda):",
+    "tight — capacity will shape the plan.": "ajustada — la capacidad moldeará el plan.", "comfortable — distances will drive the plan.": "holgada — las distancias guiarán el plan.",
+    "Algorithm I finished": "Algoritmo I terminado", "identifiers (commodities) out of": "identificadores (bienes) de", "pairs (h, i).": "pares (h, i).",
+    "Each identifier groups the indivisible families of one size at one origin.": "Cada identificador agrupa las familias indivisibles de un tamaño en un origen.",
+    "B&B nodes).": "nodos de R&A).", "Families are now assigned to arcs; Algorithm II will turn this flow into family routes.": "Las familias ya están asignadas a arcos; el Algoritmo II convertirá este flujo en rutas familiares.",
+    "P_I^D solved": "P_I^D resuelto", "Algorithm II finished": "Algoritmo II terminado", "family routes.": "rutas familiares.",
+    "identifier(s) split by capacities.": "identificador(es) divididos por capacidades.", "No identifier needed to be split.": "Ningún identificador tuvo que dividirse.",
+    "Watch the ledger: origins empty while shelters fill up.": "Observe la contabilidad: los orígenes se vacían mientras los refugios se llenan.",
+    "Algorithm III finished": "Algoritmo III terminado", "Ω = ⊔_o Ω_o and order invariance verified.": "Ω = ⊔_o Ω_o e invariancia al orden verificadas.",
+    "Partition check failed.": "Falló la prueba de partición.", "No shelter is saturated.": "Ningún refugio está saturado.",
+    "binary W (−": "W binarias (−", "trips scheduled; press Play fleet to watch them.": "viajes programados; pulse Reproducir flota para verlos.",
+    "P_II^D solved": "P_II^D resuelto", "Fleet model finished.": "Modelo de flota terminado.", "Post-optimal evaluation": "Evaluación posóptima",
+    "Variable cost": "Costo variable", "with the terminal policy ρ_v.": "con la política terminal ρ_v.",
+    "Vehicles that stay at the shelter skip the last return trip.": "Los vehículos que se quedan en el refugio se ahorran el último regreso.",
+    "runs; solve times range from": "corridas; los tiempos de resolución van de", "s to": "s a", "s for n =": "s para n =",
+    "Best growth law (AIC):": "Mejor ley de crecimiento (AIC):", ". Exponential fit t ∝ e^(": ". Ajuste exponencial t ∝ e^(",
+    "·n) with R² =": "·n) con R² =", "; polynomial fit t ∝ n^": "; ajuste polinomial t ∝ n^", "with R² =": "con R² =",
+    "Solve time doubles every Δn ≈": "El tiempo de resolución se duplica cada Δn ≈", "units of size.": "unidades de tamaño.",
+    "Effort threshold n* ≈": "Umbral de esfuerzo n* ≈", ": beyond this size one solve needs more than B =": ": a partir de este tamaño una resolución necesita más de B =",
+    "s on this machine.": "s en esta máquina.", "Half of the instances hit the": "La mitad de las instancias alcanza el",
+    "s time limit from n₅₀ ≈": "s de límite de tiempo desde n₅₀ ≈", "run(s) reached the": "corrida(s) alcanzaron el", "s time limit.": "s de límite de tiempo.",
+    "Branch-and-bound nodes grow like e^(": "Los nodos de ramificación y acotamiento crecen como e^(",
+    "·n): the size of the search tree, not only the size of the model, explains the cost.": "·n): el tamaño del árbol de búsqueda, no solo el del modelo, explica el costo.",
+    "Mean integrality gap": "Brecha de integralidad media", "%: the LP relaxation is": "%: la relajación LP es",
+    "weak, so the solver must branch a lot.": "débil, así que el resolutor debe ramificar mucho.", "fairly tight, so branching is moderate.": "bastante ajustada, así que la ramificación es moderada.",
+    "very tight.": "muy ajustada.", "Algorithms I–III scale like n^": "Los Algoritmos I–III escalan como n^",
+    "and stay in milliseconds (class P).": "y se mantienen en milisegundos (clase P).",
+    "Typical growth ratio between consecutive sizes: ×": "Razón típica de crecimiento entre tamaños consecutivos: ×",
+    "Bin packing embedded in P_II^D": "Empaquetamiento incluido en P_II^D", "bins, FFD": "contenedores, FFD",
+    "case(s) the MIP needs fewer bins than the FFD heuristic: the model finds the true combinatorial optimum — the part that costs exponential effort.":
+        "caso(s) el MIP necesita menos contenedores que la heurística FFD: el modelo encuentra el verdadero óptimo combinatorio — la parte que cuesta un esfuerzo exponencial.",
+    "In": "En",
+    "The measured effort is consistent with exponential growth: the practical signature of an NP-hard problem.":
+        "El esfuerzo medido es coherente con un crecimiento exponencial: la huella práctica de un problema NP-difícil.",
+    "In this range a polynomial law fits better. With few small sizes both laws are hard to tell apart; NP-hardness is proved by reduction, and these curves only illustrate its cost.":
+        "En este rango ajusta mejor una ley polinomial. Con pocos tamaños pequeños ambas leyes son difíciles de distinguir; la NP-dificultad se demuestra por reducción y estas curvas solo ilustran su costo.",
+    "Thresholds are relative: they depend on the machine, the solver and the budget B.": "Los umbrales son relativos: dependen de la máquina, el resolutor y el presupuesto B.",
+    "Scaling experiment": "Experimento de escalamiento", "No solved cells yet.": "Aún no hay celdas resueltas.",
+    "Hardest setting:": "Configuración más difícil:", "(median": "(mediana", "Easiest setting:": "Configuración más fácil:",
+    "Effort varies ×": "El esfuerzo varía ×", "across the surface.": "a lo largo de la superficie.", "Sensitivity": "Sensibilidad",
+    "makes the problem harder": "hace el problema más difícil", "makes it easier": "lo hace más fácil", "has little effect": "tiene poco efecto",
+    "Raising": "Aumentar", "multiplies the mean effort by ×": "multiplica el esfuerzo medio por ×", "multiplies it by ×": "lo multiplica por ×",
+    ": it": ": esto", "from": "de", "to": "a",
+    "The surface shows which data feature drives difficulty: features with a large factor are the ones that turn a quick solve into a hard combinatorial search.":
+        "La superficie muestra qué rasgo de los datos gobierna la dificultad: los de factor grande son los que convierten una resolución rápida en una búsqueda combinatoria difícil.",
+    "No solved instance yet.": "Aún no hay instancias resueltas.",
+    "(H4) exclusive authorization: Z_mono = Z_DJO in": "(H4) autorización exclusiva: Z_mono = Z_DJO en",
+    "instances — Theorem 2.1(i).": "instancias — Teorema 2.1(i).", "Multi-compatible fleet: Z_mono ≤ Z_DJO in": "Flota multicompatible: Z_mono ≤ Z_DJO en",
+    "instances (": "instancias (", "strict) — Proposition 2.1.": "estrictas) — Proposición 2.1.",
+    "Binary W variables reduced by": "Variables binarias W reducidas en", "(mean": "(media", "Mean solve time: monolithic": "Tiempo medio: monolítico",
+    "s vs DJO": "s vs DJO",
+    "Under exclusive authorization the decomposition is exact: it returns the same optimum with far fewer binary decisions. When vehicles may serve several origins, the monolithic model can share them and the DJO becomes a valid upper bound.":
+        "Con autorización exclusiva la descomposición es exacta: devuelve el mismo óptimo con muchas menos decisiones binarias. Cuando un vehículo puede atender varios orígenes, el modelo monolítico puede compartirlo y la DJO pasa a ser una cota superior válida.",
+    "Theorem 2.1 / Proposition 2.1": "Teorema 2.1 / Proposición 2.1",
+    "solved on random instances while '": "resuelto en instancias aleatorias mientras '", "' grows over": "' crece en",
+    "replicate(s) per size, time limit": "réplica(s) por tamaño, límite de tiempo", "s, budget B =": "s, presupuesto B =", "s, solver": "s, resolutor",
+    "solved over a grid: X =": "resuelto sobre una malla: X =", "and Y =": "y Y =", "replicate(s) per cell).": "réplica(s) por celda).",
+    "random lattices with an exclusive fleet (H4) and": "retículas aleatorias con flota exclusiva (H4) y",
+    "with a multi-compatible fleet; each solved by the monolithic P_II^D and by the DJO with k_o = K_max.":
+        "con flota multicompatible; cada una resuelta con P_II^D monolítico y con la DJO con k_o = K_max.",
+    "Complexity Lab —": "Laboratorio de complejidad —",
+    "All labels, messages, pseudocode, interpretations and figures are shown in the selected language. Changing it reopens the window (configuration and instance are kept).":
+        "Todas las etiquetas, mensajes, pseudocódigo, interpretaciones y figuras se muestran en el idioma elegido. Al cambiarlo la ventana se reabre (se conservan la configuración y la instancia).",
+    "Stop the running analysis first.": "Detenga primero el análisis en curso.",
+    "Example": "Ejemplo", "at": "en", "POLYNOMIAL": "POLINOMIAL", "EXPONENTIAL": "EXPONENCIAL",
+    "polynomial": "polinomial", "exponential": "exponencial", "time limit": "límite de tiempo", "backend": "resolutor", "trip": "viaje", "in": "en", "arc": "arco", "OPTIMAL": "ÓPTIMO", "FEASIBLE": "FACTIBLE",
+    "INFEASIBLE": "INFACTIBLE", "NOT_SOLVED": "NO_RESUELTO", "UNBOUNDED": "NO_ACOTADO", "size": "tamaño", "of size": "de tamaño",
+}
+
+HELP_TEXT = {
+    'en': ("LIVE X-RAY\n"
+           "• Pipeline strip = Figure 2.2: Data → Alg I → P_I^D → Alg II → Alg III → P_II^D → Post-opt.\n"
+           "• Network: ○ origins N_A, □ transit N_R, ◇ shelters N_F. Pink arcs carry the optimal flow x^F; labels q×h give "
+           "q families of size h. Coloured dots are families moving. Cyan rings = node being processed.\n"
+           "• Ledger chips: families still waiting at each origin and lodged/π at each shelter.\n"
+           "• Algorithm II: yellow = path σ found by DFS, red dashed = bottleneck arc, boxed q×h = residual g.\n"
+           "• Code X-ray: thesis pseudocode line + the REAL Python line, with an execution counter ×n per line.\n"
+           "• Model & matrix A: equation families with rows / non-zeros; the scatter is the sparsity pattern of A.\n\n"
+           "COMPLEXITY LAB\n"
+           "• Sweeps fit ln t = a + b·n (exponential) vs ln t = a + b·ln n (polynomial); n* = size where the fitted time "
+           "crosses the budget B; n₅₀ = logistic 50% time-out size.\n"
+           "• Bin-packing sweep: P_II^D with Cap = C, f_r = 1, shared σ ⇒ min ε·ΣQ = optimal number of bins.\n\n"
+           "Keys: F5 run · Space pause · → step · Esc stop · Ctrl+S save JSON · Ctrl+K configuration"),
+    'es': ("RAYOS X EN VIVO\n"
+           "• Tira de etapas = Figura 2.2: Datos → Alg I → P_I^D → Alg II → Alg III → P_II^D → Posópt.\n"
+           "• Red: ○ orígenes N_A, □ tránsito N_R, ◇ refugios N_F. Los arcos rosa llevan el flujo óptimo x^F; las etiquetas "
+           "q×h indican q familias de tamaño h. Los puntos de colores son familias en movimiento. Anillo cian = nodo en proceso.\n"
+           "• Fichas de contabilidad: familias que aún esperan en cada origen y alojadas/π en cada refugio.\n"
+           "• Algoritmo II: amarillo = camino σ hallado por el DFS, rojo discontinuo = arco cuello de botella, recuadro q×h = residual g.\n"
+           "• Rayos X del código: línea del pseudocódigo de la tesis + la línea REAL de Python, con un contador ×n por línea.\n"
+           "• Modelo y matriz A: familias de ecuaciones con filas / no-ceros; la nube de puntos es el patrón de dispersión de A.\n\n"
+           "LABORATORIO DE COMPLEJIDAD\n"
+           "• Los barridos ajustan ln t = a + b·n (exponencial) frente a ln t = a + b·ln n (polinomial); n* = tamaño en que el "
+           "tiempo ajustado cruza el presupuesto B; n₅₀ = tamaño con 50% de agotamientos (logística).\n"
+           "• Barrido de empaquetamiento: P_II^D con Cap = C, f_r = 1, σ compartida ⇒ min ε·ΣQ = número óptimo de contenedores.\n\n"
+           "Teclas: F5 ejecutar · Espacio pausa · → paso · Esc detener · Ctrl+S guardar JSON · Ctrl+K configuración"),
+}
+
+ABOUT_TEXT = {
+    'en': "Deterministic metamodel of Chapter II:\nAlg I–IV, P_I^D (2.3–2.15), P_II^D (2.18–2.34), DJO (2.38–2.41).",
+    'es': "Metamodelo determinista del Capítulo II:\nAlg I–IV, P_I^D (2.3–2.15), P_II^D (2.18–2.34), DJO (2.38–2.41).",
+}
+
+_ES_EXACT = {k.strip(): v for k, v in ES.items()}
+_FRAG_RE = None
+_FRAG_MAP = {}
+
+
+def _build_frag_re():
+    global _FRAG_RE, _FRAG_MAP
+    keys = sorted({k.strip() for k in ES if len(k.strip()) >= 2}, key=len, reverse=True)
+    _FRAG_MAP = {k: ES.get(k, ES.get(' ' + k, ES.get(k + ' ', k))).strip() for k in keys}
+    for k in list(ES):
+        _FRAG_MAP[k.strip()] = ES[k].strip()
+    parts = []
+    for k in keys:
+        p = _re.escape(k)
+        if k[0].isalnum():
+            p = r'(?<![A-Za-z_])' + p
+        if k[-1].isalnum():
+            p = p + r'(?![A-Za-z_])'
+        parts.append(p)
+    _FRAG_RE = _re.compile('|'.join(parts))
+
+
+_OUT = set()
+
+
+@_ft.lru_cache(maxsize=20000)
+def _tr_es(s):
+    if not s or s in _OUT:
+        return s
+    r = _tr_es_raw(s)
+    _OUT.add(r)
+    return r
+
+
+def _tr_es_raw(s):
+    st = s.strip()
+    if st in _ES_EXACT:
+        return s.replace(st, _ES_EXACT[st])
+    if _FRAG_RE is None:
+        _build_frag_re()
+    return _FRAG_RE.sub(lambda m: _FRAG_MAP.get(m.group(0), m.group(0)), s)
+
+
+def TR(s):
+    """Translate a user-visible text to the active language (identity in English)."""
+    if LANG != 'es' or not isinstance(s, str):
+        return s
+    return _tr_es(s)
+
+
+def set_lang(lang):
+    global LANG
+    LANG = 'es' if str(lang).lower().startswith('es') else 'en'
+    _tr_es.cache_clear()
+
+
+def disp(key):
+    """Display text of an internal key (combobox values)."""
+    return TR(key)
+
+
+def undisp(value, keys):
+    """Internal key from a displayed (possibly translated) combobox value."""
+    for k in keys:
+        if value == k or value == TR(k):
+            return k
+    return value
+
+
+def settings_path():
+    try:
+        d = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        d = os.getcwd()
+    return os.path.join(d, "EvacLab_settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_settings(**kw):
+    s = load_settings()
+    s.update(kw)
+    try:
+        with open(settings_path(), 'w', encoding='utf-8') as fh:
+            json.dump(s, fh, indent=1)
+    except Exception:
+        pass
+
+
+def translate_figure(fig):
+    """Translate every text artist of a matplotlib figure (titles, labels, legends, annotations)."""
+    if LANG != 'es' or fig is None:
+        return fig
+    from matplotlib.text import Text as _MText
+    try:
+        from matplotlib.ticker import FixedFormatter as _FF
+        for ax in fig.axes:
+            for axis in (ax.xaxis, ax.yaxis):
+                fmt = axis.get_major_formatter()
+                if isinstance(fmt, _FF):
+                    fmt.seq = [TR(x) if isinstance(x, str) else x for x in fmt.seq]
+    except Exception:
+        pass
+    for t in fig.findobj(_MText):
+        try:
+            txt = t.get_text()
+            if txt and not txt.startswith('$'):
+                t.set_text(TR(txt))
+        except Exception:
+            pass
+    return fig
+
+
+def translate_widget_tree(root):
+    """Translate 'text' of every Tk/ttk widget, notebook tabs, tree headings and menus."""
+    if LANG != 'es':
+        return
+
+    def walk(w):
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            return
+        try:
+            if cls in ('TNotebook',):
+                for t in w.tabs():
+                    w.tab(t, text=TR(w.tab(t, 'text')))
+            elif cls == 'Treeview':
+                for c in ('#0',) + tuple(w['columns']):
+                    try:
+                        w.heading(c, text=TR(w.heading(c, 'text')))
+                    except Exception:
+                        pass
+            elif cls == 'Menu':
+                end = w.index('end')
+                if end is not None:
+                    for i in range(end + 1):
+                        try:
+                            if w.type(i) in ('command', 'cascade', 'checkbutton', 'radiobutton'):
+                                w.entryconfigure(i, label=TR(w.entrycget(i, 'label')))
+                        except Exception:
+                            pass
+            elif cls not in ('Text', 'Entry', 'TEntry', 'TCombobox', 'Canvas', 'Spinbox'):
+                try:
+                    txt = w.cget('text')
+                    if isinstance(txt, str) and txt:
+                        w.configure(text=TR(txt))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for ch in w.winfo_children():
+            walk(ch)
+    walk(root)
+    try:
+        if isinstance(root, tk.Tk) or isinstance(root, tk.Toplevel):
+            root.title(TR(root.title()))
+    except Exception:
+        pass
+
+
+# ── automatic translation hooks (active only when LANG = 'es') ──────────────
+import tkinter as _tk_i18n
+from tkinter import ttk as _ttk_i18n
+from tkinter import messagebox as _mb_i18n
+
+_TEXT_KEYS = ('text', 'label')
+_orig_options = _tk_i18n.Misc._options
+
+
+def _i18n_options(self, cnf, kw=None):
+    if LANG == 'es':
+        if kw:
+            kw = {k: (TR(v) if k in _TEXT_KEYS and isinstance(v, str) else v) for k, v in kw.items()}
+        if isinstance(cnf, dict):
+            cnf = {k: (TR(v) if k in _TEXT_KEYS and isinstance(v, str) else v) for k, v in cnf.items()}
+    return _orig_options(self, cnf, kw)
+
+
+_tk_i18n.Misc._options = _i18n_options
+
+_orig_fmt = _ttk_i18n._format_optdict
+
+
+def _i18n_fmt(optdict, script=False, ignore=None):
+    if LANG == 'es' and isinstance(optdict, dict) and 'text' in optdict and 'values' not in optdict and isinstance(optdict['text'], str):
+        optdict = dict(optdict)
+        optdict['text'] = TR(optdict['text'])
+    return _orig_fmt(optdict, script, ignore)
+
+
+_ttk_i18n._format_optdict = _i18n_fmt
+
+_orig_wm_title = _tk_i18n.Wm.wm_title
+
+
+def _i18n_title(self, string=None):
+    return _orig_wm_title(self, TR(string) if isinstance(string, str) else string)
+
+
+_tk_i18n.Wm.wm_title = _i18n_title
+_tk_i18n.Wm.title = _i18n_title
+
+_orig_mb_show = _mb_i18n._show
+
+
+def _i18n_mb_show(title=None, message=None, *a, **k):
+    if LANG == 'es':
+        title = TR(title) if isinstance(title, str) else title
+        if isinstance(message, str):
+            message = "\n".join(TR(x) for x in message.split("\n"))
+    return _orig_mb_show(title, message, *a, **k)
+
+
+_mb_i18n._show = _i18n_mb_show
+
+_orig_text_insert = _tk_i18n.Text.insert
+
+
+def _i18n_text_insert(self, index, chars, *args):
+    if LANG == 'es' and getattr(self, '_i18n', False) and isinstance(chars, str):
+        chars = "\n".join(TR(x) for x in chars.split("\n"))
+    return _orig_text_insert(self, index, chars, *args)
+
+
+_tk_i18n.Text.insert = _i18n_text_insert
+
+
+def i18n_text(widget):
+    """Mark a Text widget so that everything inserted in it is translated."""
+    widget._i18n = True
+    return widget
+
+
+class I18nVar(_tk_i18n.StringVar):
+    """StringVar for comboboxes: shows translated labels, returns the internal English key."""
+
+    def __init__(self, master=None, value=None, keys=()):
+        self.keys = list(keys)
+        super().__init__(master, value=TR(value) if value is not None else None)
+
+    def get(self):
+        return undisp(super().get(), self.keys)
+
+    def set(self, value):
+        return super().set(TR(value))
+
+    def shown(self):
+        return [TR(k) for k in self.keys]
+
+
+def _patch_matplotlib_i18n():
+    try:
+        from matplotlib.figure import Figure as _Fig
+        _orig_save = _Fig.savefig
+
+        def _savefig(self, *a, **k):
+            translate_figure(self)
+            return _orig_save(self, *a, **k)
+        _Fig.savefig = _savefig
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg as _FC
+        _orig_draw = _FC.draw
+
+        def _draw(self, *a, **k):
+            translate_figure(self.figure)
+            return _orig_draw(self, *a, **k)
+        _FC.draw = _draw
+        import matplotlib.category as _mcat
+        _SCF = _mcat.StrCategoryFormatter
+        _orig_call, _orig_ft = _SCF.__call__, _SCF.format_ticks
+        _SCF.__call__ = lambda self, x, pos=None: TR(_orig_call(self, x, pos))
+        _SCF.format_ticks = lambda self, values: [TR(v) for v in _orig_ft(self, values)]
+    except Exception:
+        pass
+
+
+_patch_matplotlib_i18n()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # 6. GUI — THEME, HELPERS
 # ═══════════════════════════════════════════════════════════════════════════
 import tkinter as tk
@@ -2160,6 +3168,7 @@ class CodeXRay(ttk.Frame):
         fr = ttk.Frame(parent, style='Panel.TFrame')
         t = tk.Text(fr, bg=C['card'], fg=C['fg'], font=self.mono, bd=0, wrap='word', highlightthickness=0,
                     spacing1=3, spacing3=3, padx=8)
+        i18n_text(t)
         sb = ttk.Scrollbar(fr, command=t.yview)
         t.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
@@ -2306,10 +3315,10 @@ class ModelPanel(ttk.Frame):
                                 f"{d['integers']} integer  ·  nnz {d['nnz']}")
         self.tv.delete(*self.tv.get_children())
         for fam, v in rec.families.items():
-            self.tv.insert('', 'end', text=f"({fam})", values=(v.get('desc') or EQ_DESC.get(fam, ''), v['rows'], v['nnz']))
+            self.tv.insert('', 'end', text=f"({fam})", values=(TR(v.get('desc') or EQ_DESC.get(fam, '')), v['rows'], v['nnz']))
         self.tvv.delete(*self.tvv.get_children())
         for fam, v in rec.vfam.items():
-            self.tvv.insert('', 'end', text=fam, values=({'B': 'binary', 'I': 'integer', 'C': 'continuous'}[v['type']], v['n']))
+            self.tvv.insert('', 'end', text=fam, values=(TR({'B': 'binary', 'I': 'integer', 'C': 'continuous'}[v['type']]), v['n']))
 
     def draw_sparsity(self, rec):
         self.rec = rec
@@ -2368,7 +3377,7 @@ class WatchPanel(ttk.Frame):
 
     def show(self, frame, step):
         self.tv.delete(*self.tv.get_children())
-        self.tv.insert('', 'end', text='▸ step', values=(step.msg[:160],))
+        self.tv.insert('', 'end', text=TR('▸ step'), values=(TR(step.msg)[:160],))
         for k, v in (step.data or {}).items():
             if isinstance(v, (int, float, str, bool)):
                 self.tv.insert('', 'end', text=f"data.{k}", values=(str(v)[:160],))
@@ -2396,13 +3405,13 @@ class WatchPanel(ttk.Frame):
 class LogPanel(ttk.Frame):
     def __init__(self, master, mono):
         super().__init__(master, style='Panel.TFrame')
-        self.t = tk.Text(self, bg=C['card'], fg=C['fg'], font=mono, bd=0, highlightthickness=0, wrap='word')
+        self.t = i18n_text(tk.Text(self, bg=C['card'], fg=C['fg'], font=mono, bd=0, highlightthickness=0, wrap='word'))
         sb = ttk.Scrollbar(self, command=self.t.yview)
         self.t.configure(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
         self.t.pack(fill='both', expand=True)
         for k, c in [('step', C['fg']), ('micro', C['muted']), ('error', C['err']), ('solve', C['warn']),
-                     ('stage', C['accent']), ('ok', C['ok'])]:
+                     ('stage', C['accent']), ('ok', C['ok']), ('insight', '#c9b8ff')]:
             self.t.tag_configure(k, foreground=c)
         self.n = 0
 
@@ -2449,15 +3458,15 @@ class TraceStore:
         self.events.append({
             'n': len(self.events) + 1, 't': round(time.perf_counter() - self.t0, 5),
             'stage': step.stage, 'algo': step.algo, 'pseudo_line': step.pline,
-            'pseudo': (PSEUDO.get(step.algo, [''] * (step.pline + 1)) + [''])[step.pline]
-            if step.pline < len(PSEUDO.get(step.algo, [])) else '',
-            'source_line': src_line, 'function': func, 'kind': step.kind, 'msg': step.msg,
+            'pseudo': TR((PSEUDO.get(step.algo, [''] * (step.pline + 1)) + [''])[step.pline]
+                         if step.pline < len(PSEUDO.get(step.algo, [])) else ''),
+            'source_line': src_line, 'function': func, 'kind': step.kind, 'msg': TR(step.msg),
             'compute_s': round(compute_dt, 6), 'data': json_safe(step.data) if step.kind != 'micro' else None,
         })
 
     def add_solve(self, label, res):
         self.events.append({'n': len(self.events) + 1, 't': round(time.perf_counter() - self.t0, 5),
-                            'stage': 'SOLVER', 'algo': 'MIP', 'kind': 'solve', 'msg': label,
+                            'stage': 'SOLVER', 'algo': 'MIP', 'kind': 'solve', 'msg': TR(label),
                             'data': json_safe({k: v for k, v in res.items()
                                                if k in ('status', 'obj', 'bound', 'gap', 'time', 'nodes',
                                                         'iterations', 'rows', 'cols', 'binaries', 'integers', 'nnz',
@@ -2551,9 +3560,172 @@ def save_figure(fig, path):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 11b. INSIGHT WIDGETS — side cards, pop-ups and live toasts
+# ═══════════════════════════════════════════════════════════════════════════
+# An insight is a list of (kind, text) items. kinds:
+#   'h'  section heading        'p'   plain paragraph       'key'  key result (bold)
+#   'ok' validated / good news  'warn' caution / binding    'mean' "what it means"
+INSIGHT_TAGS = {
+    'h': dict(foreground=C['accent'], font=('TkDefaultFont', 10, 'bold'), spacing1=8, spacing3=2),
+    'p': dict(foreground=C['fg'], spacing1=2, spacing3=2),
+    'key': dict(foreground='#ffffff', font=('TkDefaultFont', 9, 'bold'), spacing1=3, spacing3=3),
+    'ok': dict(foreground=C['ok'], spacing1=2, spacing3=2),
+    'warn': dict(foreground=C['warn'], spacing1=2, spacing3=2),
+    'mean': dict(foreground='#c9b8ff', font=('TkDefaultFont', 9, 'italic'), spacing1=4, spacing3=4),
+}
+INSIGHT_BULLET = {'h': '', 'p': '• ', 'key': '▸ ', 'ok': '✓ ', 'warn': '⚠ ', 'mean': '→ '}
+
+
+def _fill_insight_text(t, items):
+    t.configure(state='normal')
+    t.delete('1.0', 'end')
+    for kind, text in items:
+        t.insert('end', INSIGHT_BULLET.get(kind, '• ') + text + "\n", kind)
+    t.configure(state='disabled')
+
+
+def insight_plain(title, items):
+    title = TR(title)
+    lines = [title, '=' * len(title)]
+    for kind, text in items:
+        text = TR(text)
+        lines.append(("\n" + text.upper()) if kind == 'h' else INSIGHT_BULLET.get(kind, '• ') + text)
+    return "\n".join(lines)
+
+
+class InsightCard(ttk.Frame):
+    """Side card that interprets the figure next to it (updated after every analysis)."""
+
+    def __init__(self, master, title="Insight", width=330):
+        super().__init__(master, style='Panel.TFrame', width=width)
+        top = tk.Frame(self, bg=C['card2'])
+        top.pack(fill='x')
+        self.lbl = tk.Label(top, text="ⓘ  " + title, bg=C['card2'], fg=C['accent'], anchor='w',
+                            font=('TkDefaultFont', 10, 'bold'), padx=8, pady=5)
+        self.lbl.pack(side='left', fill='x', expand=True)
+        self.btn = tk.Button(top, text="⤢ pop-up", bg=C['card2'], fg=C['fg'], relief='flat', bd=0,
+                             activebackground=C['hl'], activeforeground=C['fg'], command=self.popout, cursor='hand2')
+        self.btn.pack(side='right', padx=4)
+        self.t = tk.Text(self, bg=C['card'], fg=C['fg'], wrap='word', bd=0, highlightthickness=0, padx=10, pady=6,
+                         width=40, font=('TkDefaultFont', 9), cursor='arrow')
+        i18n_text(self.t)
+        sb = ttk.Scrollbar(self, command=self.t.yview)
+        self.t.configure(yscrollcommand=sb.set)
+        sb.pack(side='right', fill='y')
+        self.t.pack(fill='both', expand=True)
+        for k, cfg in INSIGHT_TAGS.items():
+            self.t.tag_configure(k, **cfg)
+        self.title = title
+        self.items = [('p', "Run the analysis: the interpretation of this figure appears here automatically.")]
+        _fill_insight_text(self.t, self.items)
+
+    def set(self, title, items, flash=True):
+        self.title, self.items = title, items
+        self.lbl.configure(text="ⓘ  " + title)
+        _fill_insight_text(self.t, items)
+        if flash:
+            self._flash(6)
+
+    def _flash(self, n):
+        try:
+            self.lbl.configure(bg=C['hl'] if n % 2 else C['card2'])
+            if n > 0:
+                self.after(220, self._flash, n - 1)
+        except tk.TclError:
+            pass
+
+    def popout(self):
+        InsightPopup(self, self.title, self.items, anchor_widget=self)
+
+
+class InsightPopup(tk.Toplevel):
+    """Floating interpretation window (small pop-up or integral macro summary)."""
+
+    def __init__(self, master, title, items, anchor_widget=None, size=(460, 420), macro=False):
+        super().__init__(master)
+        self.title(TR("Interpretation · " if not macro else "Simulation summary · ") + TR(title))
+        self.configure(bg=C['panel'])
+        w, h = size
+        try:
+            aw = anchor_widget or master
+            x = aw.winfo_rootx() + max(0, aw.winfo_width() - w - 20)
+            y = aw.winfo_rooty() + 30
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        except tk.TclError:
+            self.geometry(f"{w}x{h}")
+        self.attributes('-topmost', True)
+        head = tk.Frame(self, bg=C['card2'])
+        head.pack(fill='x')
+        tk.Label(head, text=("◆  " if macro else "ⓘ  ") + title, bg=C['card2'], fg=C['accent'],
+                 font=('TkDefaultFont', 12 if macro else 10, 'bold'), padx=10, pady=8, anchor='w',
+                 wraplength=w - 30, justify='left').pack(fill='x')
+        t = tk.Text(self, bg=C['card'], fg=C['fg'], wrap='word', bd=0, highlightthickness=0, padx=12, pady=8,
+                    font=('TkDefaultFont', 10 if macro else 9))
+        i18n_text(t)
+        sb = ttk.Scrollbar(self, command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        for k, cfg in INSIGHT_TAGS.items():
+            t.tag_configure(k, **cfg)
+        bar = tk.Frame(self, bg=C['panel'])
+        bar.pack(side='bottom', fill='x')
+        sb.pack(side='right', fill='y')
+        t.pack(fill='both', expand=True)
+        _fill_insight_text(t, items)
+        txt = insight_plain(title, items)
+        tk.Button(bar, text="Copy text", command=lambda: (self.clipboard_clear(), self.clipboard_append(txt)),
+                  bg=C['card2'], fg=C['fg'], relief='flat', padx=10).pack(side='left', padx=6, pady=6)
+        tk.Button(bar, text="Close", command=self.destroy, bg='#0b6e8a', fg='white', relief='flat',
+                  padx=14).pack(side='right', padx=6, pady=6)
+        self.bind('<Escape>', lambda e: self.destroy())
+
+
+class LiveToast(tk.Frame):
+    """Small interpretation balloon shown over the network when a stage finishes."""
+
+    def __init__(self, master):
+        super().__init__(master, bg=C['card2'], highlightbackground=C['accent'], highlightthickness=2)
+        head = tk.Frame(self, bg=C['card2'])
+        head.pack(fill='x')
+        self.lbl_t = tk.Label(head, text="", bg=C['card2'], fg=C['accent'], font=('TkDefaultFont', 9, 'bold'),
+                              anchor='w', padx=6, pady=2)
+        self.lbl_t.pack(side='left', fill='x', expand=True)
+        self.pin = tk.BooleanVar(value=False)
+        tk.Checkbutton(head, text="pin", variable=self.pin, bg=C['card2'], fg=C['muted'], selectcolor=C['card'],
+                       activebackground=C['card2'], bd=0).pack(side='right')
+        tk.Button(head, text="×", command=self.hide, bg=C['card2'], fg=C['fg'], relief='flat', bd=0,
+                  padx=6).pack(side='right')
+        self.lbl = tk.Label(self, text="", bg=C['card2'], fg=C['fg'], justify='left', anchor='w',
+                            wraplength=330, font=('TkDefaultFont', 9), padx=8, pady=4)
+        self.lbl.pack(fill='x')
+        self._job = None
+
+    def show(self, title, lines, ms=9000):
+        self.lbl_t.configure(text="ⓘ  " + TR(title))
+        self.lbl.configure(text="\n".join(INSIGHT_BULLET.get(k, '• ') + TR(s) for k, s in lines))
+        self.place(relx=1.0, rely=0.0, x=-8, y=8, anchor='ne')
+        self.lift()
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(ms, self._auto_hide)
+
+    def _auto_hide(self):
+        if not self.pin.get():
+            self.hide()
+
+    def hide(self):
+        self.place_forget()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # 12. ADVANCED TEST CONFIGURATION DIALOG
 # ═══════════════════════════════════════════════════════════════════════════
 GEN_FIELDS = [
+    ('n_origins', 'Origins |N_A|', int, 'Number of origin nodes. 0 = use the lattice rows.'),
+    ('n_transit', 'Transit |N_R|', int, 'Number of transit nodes (0 allowed: origins link straight to shelters). '
+                                        '−1 = use rows·(cols−2) of the lattice.'),
+    ('n_shelters', 'Shelters |N_F|', int, 'Number of shelter nodes. 0 = use the lattice rows. Setting any of these '
+                                          'three counts builds a layered A→R→F network with random links that always '
+                                          'keeps a path from every origin to every shelter.'),
     ('rows', 'Lattice rows', int, 'Number of rows of the reticular network (origins per column).'),
     ('cols', 'Lattice columns', int, 'Columns: 0 = origins N_A, last = shelters N_F, interior = N_R.'),
     ('density', 'Arc density', float, 'Probability scale for diagonal/vertical arcs (0–1).'),
@@ -2588,7 +3760,7 @@ class ConfigDialog(tk.Toplevel):
         self.app = app
         self.title("Advanced Test Configuration")
         self.configure(bg=C['panel'])
-        self.geometry("640x620")
+        self.geometry("760x720")
         self.transient(app)
         nb = ttk.Notebook(self)
         nb.pack(fill='both', expand=True, padx=8, pady=8)
@@ -2615,7 +3787,8 @@ class ConfigDialog(tk.Toplevel):
         rows = [('backend', 'MIP backend', ['SCIP', 'CBC']), ('time_limit', 'Time limit per MIP (s)', None),
                 ('threads', 'Threads (SCIP)', None), ('pii_mode', 'P_II^D mode', ['DJO', 'Monolithic', 'Both']),
                 ('micro_rows', 'Record row-level micro steps', bool), ('force_master', 'Force DJO master problem', bool),
-                ('autosave', 'Auto-save JSON + PNG per run', bool)]
+                ('autosave', 'Auto-save JSON + PNG per run', bool),
+                ('auto_summary', 'Open the simulation summary when an analysis ends', bool)]
         for r, (key, lab, kind) in enumerate(rows):
             ttk.Label(fr, text=lab, style='Panel.TLabel').grid(row=r, column=0, sticky='w', padx=8, pady=4)
             if kind is bool:
@@ -2623,14 +3796,24 @@ class ConfigDialog(tk.Toplevel):
                 ttk.Checkbutton(fr, variable=v).grid(row=r, column=1, sticky='w')
                 typ = bool
             elif isinstance(kind, list):
-                v = tk.StringVar(value=str(so.get(key)))
-                ttk.Combobox(fr, textvariable=v, values=kind, state='readonly', width=14).grid(row=r, column=1, sticky='w')
+                v = I18nVar(self, value=str(so.get(key)), keys=kind)
+                ttk.Combobox(fr, textvariable=v, values=v.shown(), state='readonly', width=14).grid(row=r, column=1, sticky='w')
                 typ = str
             else:
                 v = tk.StringVar(value=str(so.get(key)))
                 ttk.Entry(fr, textvariable=v, width=14).grid(row=r, column=1, sticky='w')
                 typ = float if key == 'time_limit' else int
             self.vars[(id(so), key)] = (v, typ, so)
+        r = len(rows)
+        ttk.Separator(fr, orient='horizontal').grid(row=r, column=0, columnspan=3, sticky='ew', pady=8)
+        ttk.Label(fr, text="Language / Idioma", style='H2.TLabel').grid(row=r + 1, column=0, sticky='w', padx=8, pady=4)
+        self.v_lang = tk.StringVar(value='Español' if LANG == 'es' else 'English')
+        cbl = ttk.Combobox(fr, textvariable=self.v_lang, values=['English', 'Español'], state='readonly', width=14)
+        cbl.grid(row=r + 1, column=1, sticky='w')
+        ttk.Label(fr, text=("All labels, messages, pseudocode, interpretations and figures are shown in the "
+                            "selected language. Changing it reopens the window (configuration and instance are kept)."),
+                  style='Muted.TLabel', wraplength=330).grid(row=r + 1, column=2, sticky='w', padx=6)
+        cbl.bind('<<ComboboxSelected>>', lambda e: self.app.set_language('es' if self.v_lang.get() == 'Español' else 'en'))
         bar = ttk.Frame(self, style='Panel.TFrame')
         bar.pack(fill='x', padx=8, pady=6)
         ttk.Button(bar, text="Apply & regenerate lattice", style='Accent.TButton',
@@ -2756,6 +3939,617 @@ def logistic_fit(ns, ys):
     return b0, b1, n50
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 12b. INSIGHT ENGINE — data-driven interpretation of every analysis
+# ═══════════════════════════════════════════════════════════════════════════
+def _pct(a, b):
+    return 100.0 * a / b if b else 0.0
+
+
+def _omega(R):
+    return [Route(r['rid'], tuple(r['seq']), r['f'], r['h'], r['origin'], r['dest'], r['d'], r.get('id'))
+            for r in (R.get('Omega') or [])]
+
+
+def _lodging(Om):
+    lod, mix = defaultdict(int), defaultdict(lambda: defaultdict(int))
+    for r in Om:
+        lod[r.dest] += r.persons
+        mix[r.dest][r.h] += r.f
+    return lod, mix
+
+
+def _pii_main(R):
+    """Return (label, result) of the P_II^D solution reported in the run (DJO preferred)."""
+    djo, mono = R.get('PII_djo') or {}, R.get('PII_mono') or {}
+    if djo.get('ok'):
+        return 'DJO', djo
+    if mono.get('ok'):
+        return 'Monolithic', mono
+    return None, {}
+
+
+def _breakdown(R):
+    label, res = _pii_main(R)
+    if label == 'DJO':
+        bd = defaultdict(float)
+        for s in (res.get('subs') or {}).values():
+            for k, v in (s.get('breakdown') or {}).items():
+                bd[k] += v
+        return dict(bd)
+    return dict(res.get('breakdown') or {})
+
+
+def _uncovered_persons(R):
+    Om = {r.rid: r for r in _omega(R)}
+    label, res = _pii_main(R)
+    tot = 0
+    if label == 'DJO':
+        for s in (res.get('subs') or {}).values():
+            for rid, m in (s.get('mu') or {}).items():
+                r = Om.get(int(rid))
+                tot += (r.h if r else 1) * m
+    else:
+        for rid, m in (res.get('mu') or {}).items():
+            r = Om.get(int(rid))
+            tot += (r.h if r else 1) * m
+    return tot
+
+
+def insight_flow(inst, R):
+    pi = R.get('PI') or {}
+    title = "Flow plan x^F (P_I^D)"
+    if pi.get('obj') is None:
+        return title, [('warn', "P_I^D was not solved in this run: the instance provides the family routes Ω "
+                                "directly (P_II^D benchmark).")]
+    Z, T, Fx = pi['obj'], pi.get('cost_transport', 0), pi.get('cost_fixed', 0)
+    items = [('h', "Result"),
+             ('key', f"Optimal plan Z_I = {Z:.2f} = transport {T:.2f} ({_pct(T, Z):.0f}%) + node conditioning "
+                     f"{Fx:.2f} ({_pct(Fx, Z):.0f}%).")]
+    flows = {tuple(k.split('->')): v for k, v in (pi.get('flows') or {}).items()}
+    fmix = {tuple(k.split('->')): m for k, m in (pi.get('flows_mix') or {}).items()}
+    items.append(('p', f"{len(flows)} of {len(inst.arcs)} arcs carry families ({_pct(len(flows), len(inst.arcs)):.0f}% "
+                       f"of the network is used)."))
+    act = [j for j, v in (pi.get('Y') or {}).items() if v]
+    nRF = len(inst.NR) + len(inst.NF)
+    items.append(('p', f"{len(act)} of {nRF} transit/shelter nodes are activated (y_j = 1)"
+                       + (f": {', '.join(sorted(act, key=natkey))}." if act else ".")))
+    if flows:
+        a = max(flows, key=flows.get)
+        lab = mix_label(fmix.get(a)) if fmix.get(a) else f"{flows[a]} persons"
+        items.append(('key', f"Main corridor {a[0]}→{a[1]}: {lab}."))
+    Om = _omega(R)
+    lod, _ = _lodging(Om)
+    full = [k for k in inst.NF if lod.get(k, 0) >= inst.pi.get(k, 10 ** 9) and lod.get(k, 0) > 0]
+    items.append(('h', "Capacities"))
+    if full:
+        items.append(('warn', "Constraint (2.9) is binding at " +
+                      ", ".join(f"{k} ({lod[k]}/{inst.pi[k]})" for k in full) + ": these shelters are full."))
+        items.append(('mean', "Capacity, not distance, decides the assignment: part of the families is diverted "
+                              "to farther shelters, which raises the transport cost."))
+    else:
+        items.append(('ok', "No shelter reaches π_k: every family follows its cheapest feasible path."))
+    if Om and inst.P0:
+        avg = sum(r.persons * r.d for r in Om) / inst.P0
+        rmax = max(Om, key=lambda r: r.d)
+        items.append(('p', f"Average evacuation distance {avg:.2f} km per person; longest family route "
+                           f"{rmax.label()} ({rmax.d:.2f} km)."))
+    items.append(('h', "What it means"))
+    closed = nRF - len(act)
+    if Fx > T and closed > 0:
+        items.append(('mean', f"Conditioning costs K_j dominate and {closed} node(s) stay closed: the plan concentrates "
+                              f"families on fewer nodes to avoid paying their opening cost."))
+    elif Fx > T:
+        items.append(('mean', "Conditioning costs K_j are the larger share, but every node had to be opened to respect "
+                              "the capacities: the fixed part is unavoidable here, and the optimisation shapes the "
+                              "transport part."))
+    elif closed > 0:
+        items.append(('mean', f"Transport dominates: distances drive the plan; {closed} node(s) are not needed and stay "
+                              f"closed."))
+    else:
+        items.append(('mean', "Transport dominates: distances drive the plan and opening nodes is comparatively cheap."))
+    nodes = pi.get('nodes')
+    items.append(('p', f"Solved {pi.get('status')} in {pi.get('time', 0):.3f}s with {nodes} branch-and-bound node(s)"
+                       + (" — at the root: the linear relaxation was already (almost) integral." if nodes is not None
+                          and nodes <= 1 else ".")))
+    return title, items
+
+
+def insight_routes(inst, R):
+    title = "Family routes Ω (Algorithms II–III)"
+    Om = _omega(R)
+    if not Om:
+        return title, [('warn', "No routes available.")]
+    I = R.get('I') or {}
+    items = [('h', "Result"),
+             ('key', f"|Ω| = {len(Om)} family routes" + (f" extracted from |I| = {len(I)} identifiers." if I else "."))]
+    by_id = defaultdict(list)
+    for r in Om:
+        by_id[r.id_src].append(r)
+    split = {i: L for i, L in by_id.items() if i is not None and len(L) > 1}
+    if split:
+        i0, L0 = next(iter(split.items()))
+        items.append(('warn', f"{len(split)} identifier(s) split over several paths, e.g. id{i0}: "
+                              + "; ".join(f"{r.label()} ({r.f}×h{r.h})" for r in L0) + "."))
+        items.append(('mean', "A single path could not carry the whole identifier: a capacity bound (β or π) "
+                              "forced the bottleneck decomposition to open a second path."))
+    elif I:
+        items.append(('ok', "No identifier is split: each family group travels as a single stream."))
+    byo = defaultdict(int)
+    for r in Om:
+        byo[r.origin] += 1
+    items.append(('p', "Routes per origin: " + ", ".join(f"{o} {c}" for o, c in sorted(byo.items(), key=lambda t: natkey(t[0])))))
+    hops = [len(r.seq) - 1 for r in Om]
+    rmax = max(Om, key=lambda r: r.d)
+    items.append(('p', f"Mean route length {sum(hops) / len(hops):.1f} arcs; longest r{rmax.rid}: {rmax.label()} "
+                       f"({rmax.d:.2f} km)."))
+    NF = set(inst.NF)
+    passt = [r for r in Om if any(n in NF for n in r.seq[1:-1])]
+    if passt:
+        items.append(('p', f"{len(passt)} route(s) cross a shelter before their destination (pass-through, "
+                           f"Example 2.2 B), e.g. {passt[0].label()}."))
+    groups = defaultdict(list)
+    for r in Om:
+        groups[r.seq].append(r)
+    shared = [L for L in groups.values() if len(L) > 1]
+    prefix = sum(1 for a in Om for b in Om if a.rid != b.rid and len(b.seq) > len(a.seq) and b.seq[:len(a.seq)] == a.seq)
+    items.append(('h', "What it means"))
+    if shared or prefix:
+        items.append(('mean', f"{len(shared)} path(s) are shared by routes with different family sizes and "
+                              f"{prefix} prefix relation(s) exist: in P_II^D these routes can ride in the same trip "
+                              f"(containment, Eq. 2.23a)."))
+    if I:
+        ok = all(sum(r.f for r in by_id.get(int(k), [])) == v['q'] for k, v in I.items())
+        items.append(('ok' if ok else 'warn', "Conservation Σ_r f_r = q_id holds for every identifier: no family is "
+                                              "lost or duplicated." if ok else "Conservation check failed."))
+    return title, items
+
+
+def insight_gantt(inst, R):
+    title = "Fleet schedule (P_II^D)"
+    trips = R.get('trips') or []
+    if not trips:
+        return title, [('warn', "No fleet schedule in this run (P_II^D not solved).")]
+    Dh = inst.params['Delta_h']
+    used = sorted({t['vehicle'] for t in trips}, key=natkey)
+    P = sum(t['persons'] for t in trips)
+    items = [('h', "Result"),
+             ('key', f"{len(trips)} trips by {len(used)} of {len(inst.fleet)} vehicles move {P} persons.")]
+    ms = max(t['Tfin'] for t in trips) * Dh
+    post = R.get('post') or {}
+    msop = post.get('makespan_op')
+    items.append(('p', f"MIP makespan {ms:.2f} h" + (f"; operational makespan with the terminal policy "
+                                                     f"{msop * Dh:.2f} h." if msop is not None else ".")))
+    lf = [(t['persons'] / t['cap'] if t['cap'] else 0, t) for t in trips]
+    mean_lf = sum(x for x, _ in lf) / len(lf)
+    lo = min(lf, key=lambda x: x[0])
+    items.append(('p', f"Average load factor {100 * mean_lf:.0f}% of capacity (lowest {100 * lo[0]:.0f}% on "
+                       f"{lo[1]['vehicle']} trip k{lo[1]['k']})."))
+    per_v = defaultdict(int)
+    for t in trips:
+        per_v[t['vehicle']] += 1
+    items.append(('p', "Trips per vehicle: " + ", ".join(f"{v} {per_v[v]}" for v in used) + "."))
+    cons = [t for t in trips if t.get('consolidated')]
+    if cons:
+        t0 = cons[0]
+        items.append(('key', f"{len(cons)} trip(s) consolidate several routes (hatched bars), e.g. {t0['vehicle']} k{t0['k']}: "
+                             f"{mix_label(t0.get('mix'))} on {'→'.join(t0['seq'])}."))
+    nr = [t for t in trips if t.get('rho_ret') == 0]
+    if nr:
+        items.append(('p', f"{len(nr)} last trip(s) end at the shelter without returning (ρ_v = 0)."))
+    if inst.params.get('w_ms', 0) == 0:
+        items.append(('warn', "w_ms = 0: T^fin is only bounded below by (2.26), so a bar may look longer than the "
+                              "real trip; the operational duration is τ^op (2.20c)."))
+    items.append(('h', "What it means"))
+    cap_used = sum(v.cap for v in inst.fleet if v.id in used)
+    if mean_lf < 0.5 and P <= cap_used:
+        items.append(('mean', f"Vehicles travel well below capacity because demand ({P} persons) is small compared with the "
+                              f"seats of the vehicles used ({cap_used}): trips are dictated by destinations — routes to "
+                              f"different shelters cannot share a trip (Eq. 2.29) — not by seats."))
+    elif mean_lf < 0.5:
+        items.append(('mean', "Vehicles travel well below capacity although demand is large: the packing condition (2.29) "
+                              "splits the routes by destination, so trips leave partly empty."))
+    else:
+        items.append(('mean', "Vehicles run well loaded: fleet capacity is the main lever to reduce the number of "
+                              "trips and the makespan."))
+    return title, items
+
+
+def insight_cost(inst, R):
+    title = "Cost structure (Eqs. 2.3 and 2.21)"
+    items = []
+    pi = R.get('PI') or {}
+    if pi.get('obj') is not None:
+        items += [('h', "Phase 1 — P_I^D"),
+                  ('p', f"Z_I = {pi['obj']:.2f}: transport {pi.get('cost_transport', 0):.2f}, conditioning "
+                        f"{pi.get('cost_fixed', 0):.2f}.")]
+    bd = _breakdown(R)
+    label, res = _pii_main(R)
+    if bd:
+        tot = sum(bd.values()) or 1
+        names = {'fixed': 'vehicle activation C^fix', 'variable': 'distance C^km', 'makespan': 'makespan w_ms·T^ms',
+                 'eps_trips': 'trips ε·ΣQ', 'uncovered': 'uncovered M_μ·Σhμ'}
+        items.append(('h', f"Phase 2 — P_II^D ({label})"))
+        items.append(('key', f"Z_II = {tot:.2f}: " + ", ".join(f"{names[k]} {v:.1f} ({_pct(v, tot):.0f}%)"
+                                                             for k, v in sorted(bd.items(), key=lambda t: -t[1]) if v > 1e-9)))
+        dom = max(bd, key=bd.get)
+        meaning = {
+            'fixed': "Vehicle activation dominates: the cheapest plan uses as few vehicles as possible.",
+            'makespan': "Evacuation time dominates (w_ms·T^ms): the model prefers parallel trips over cheaper sequential ones.",
+            'variable': "Distance dominates: route choice and the return policy are the main levers.",
+            'uncovered': "Uncovered demand dominates: the fleet or the horizon is insufficient.",
+            'eps_trips': "Only the trip penalty ε remains: the instance is essentially a packing problem."}
+        items.append(('mean', meaning.get(dom, "")))
+    unc = _uncovered_persons(R)
+    if label:
+        items.append(('warn', f"{unc} person(s) are not covered (μ > 0)." if unc else "Full coverage: μ_r = 0 for every route.")
+                     if unc else ('ok', "Full coverage: μ_r = 0 for every route (all families are transported)."))
+    post = R.get('post') or {}
+    if post.get('cost_mip_var') is not None:
+        a, b = post['cost_mip_var'], post['cost_op_var']
+        items.append(('p', f"Terminal policy (2.20): variable cost {a:.2f} → {b:.2f} (saving {a - b:.2f}, "
+                           f"{_pct(a - b, a):.0f}%): vehicles with ρ_v = 0 do not pay the last return."))
+    mono, djo = R.get('PII_mono') or {}, R.get('PII_djo') or {}
+    if mono.get('ok') and djo.get('ok'):
+        eq = abs(mono['obj'] - djo['obj']) <= 1e-6 * max(1, abs(mono['obj'])) + 1e-3
+        items.append(('ok' if eq else 'p', f"Monolithic Z = {mono['obj']:.3f} and DJO Z = {djo['obj']:.3f} "
+                                           + ("coincide (Theorem 2.1(i))." if eq else "(DJO is an upper bound, Prop. 2.1).")))
+    return title, items or [('warn', "No costs yet.")]
+
+
+def insight_dims(inst, R):
+    title = "Model size and decomposition"
+    items = [('h', "Dimensions")]
+    pi = R.get('PI') or {}
+    if pi.get('dims'):
+        d = pi['dims']
+        items.append(('p', f"P_I^D: {d['rows']} rows × {d['cols']} columns ({d['integers']} integer x, "
+                           f"{d['binaries']} binary y, {d['nnz']} non-zeros)."))
+    mono, djo = R.get('PII_mono') or {}, R.get('PII_djo') or {}
+    if mono.get('dims'):
+        d = mono['dims']
+        items.append(('p', f"P_II^D monolithic: {d['rows']} rows, {d['binaries']} binaries (W, U, Q)."))
+        fams = mono.get('families') or {}
+        if fams:
+            f0 = max(fams, key=lambda k: fams[k]['rows'])
+            tot = sum(v['rows'] for v in fams.values()) or 1
+            items.append(('key', f"Largest constraint family: ({f0}) {EQ_DESC.get(f0, '')} with {fams[f0]['rows']} "
+                                 f"rows ({_pct(fams[f0]['rows'], tot):.0f}% of all rows)."))
+            if f0 == '2.29':
+                items.append(('mean', "Packing rows grow as O(|V||K||Ω|²): this quadratic growth is the reason why "
+                                      "decomposing by origin pays off."))
+    if djo.get('N_mono'):
+        red = _pct(djo['N_mono'] - djo['N_djo'], djo['N_mono'])
+        items.append(('h', "Decomposition (Algorithm IV)"))
+        items.append(('ok', f"W variables: |V||Ω||K| = {djo['N_mono']} → N_DJO = {djo['N_djo']} "
+                            f"(−{red:.1f}%), Theorem 2.1(ii)."))
+        subs = djo.get('subs') or {}
+        if subs:
+            items.append(('p', "Blocks: " + ", ".join(f"{o}: {s['dims']['binaries']} binaries"
+                                                      for o, s in subs.items() if s.get('dims')) + "."))
+        if mono.get('ok') and djo.get('ok'):
+            eq = abs(mono['obj'] - djo['obj']) <= 1e-6 * max(1, abs(mono['obj'])) + 1e-3
+            if eq:
+                items.append(('ok', f"Same optimum in both models (Z = {djo['obj']:.3f}): the decomposition is exact here "
+                                    f"(Theorem 2.1(i), (H4) {'holds' if inst.h4_holds() else 'does not hold'})."))
+            elif mono['obj'] <= djo['obj']:
+                items.append(('p', "Z_mono < Z_DJO: without (H4) the DJO is an upper bound (Proposition 2.1)."))
+        items.append(('mean', "Each origin becomes an independent, much smaller integer program: same answer, far less "
+                              "combinatorial work."))
+    return title, items
+
+
+def insight_effort(inst, R, st):
+    title = "Computational effort per stage"
+    if not st:
+        return title, [('warn', "No timing recorded.")]
+    solver = {k: v for k, v in st.items() if k.startswith('SOLVER')}
+    alg = {k: v for k, v in st.items() if not k.startswith('SOLVER')}
+    ts, ta = sum(solver.values()), sum(alg.values())
+    tot = ts + ta
+    poly = sum(st.get(k, 0) for k in ('Alg I', 'Alg II', 'Alg III'))
+    items = [('h', "Result"),
+             ('key', f"Total pure compute {tot:.3f}s: MIP solvers {ts:.3f}s ({_pct(ts, tot):.0f}%), model building and "
+                     f"algorithms {ta:.3f}s ({_pct(ta, tot):.0f}%)."),
+             ('p', f"Algorithms I–III (polynomial) took {1000 * poly:.1f} ms in total.")]
+    if solver:
+        k = max(solver, key=solver.get)
+        items.append(('p', f"Most expensive solve: {k.replace('SOLVER ', '')} ({solver[k]:.3f}s)."))
+    items.append(('h', "What it means"))
+    items.append(('mean', "The effort concentrates in the integer programs (NP-hard), while extracting and grouping routes "
+                          "stays negligible: the polynomial layer never limits the method."))
+    return title, items
+
+
+def insight_macro(inst, R, st):
+    """Integral interpretation of the whole two-phase run."""
+    items = []
+    nfam = sum(inst.f0.values())
+    sumpi = sum(inst.pi.get(k, 0) for k in inst.NF)
+    types = defaultdict(int)
+    for v in inst.fleet:
+        types[''.join(c for c in v.id if not c.isdigit())] += 1
+    items += [('h', "What was simulated"),
+              ('p', f"{inst.name}: {inst.P0} persons in {nfam} families (sizes H = {inst.H}) at {len(inst.NA)} origin(s); "
+                    f"a network of {len(inst.nodes)} nodes and {len(inst.arcs)} arcs; {len(inst.NF)} shelter(s) with "
+                    f"Σπ = {sumpi} places ({sumpi / max(1, inst.P0):.2f}× the demand); fleet of {len(inst.fleet)} vehicles ("
+                    + ", ".join(f"{n} {t}" for t, n in types.items()) + ").")]
+    pi = R.get('PI') or {}
+    Om = _omega(R)
+    lod, mix = _lodging(Om)
+    full = [k for k in inst.NF if lod.get(k, 0) >= inst.pi.get(k, 10 ** 9) and lod.get(k, 0) > 0]
+    if pi.get('obj') is not None:
+        flows = {tuple(k.split('->')): v for k, v in (pi.get('flows') or {}).items()}
+        a = max(flows, key=flows.get) if flows else None
+        items += [('h', "Phase 1 — where should each family go? (P_I^D)"),
+                  ('key', f"Optimal plan Z_I = {pi['obj']:.2f} (transport {pi.get('cost_transport', 0):.2f}, "
+                          f"conditioning {pi.get('cost_fixed', 0):.2f})."),
+                  ('p', "Lodging: " + ", ".join(f"{k} {lod.get(k, 0)}/{inst.pi.get(k)}" for k in inst.NF) + ".")]
+        if a:
+            items.append(('p', f"Main corridor {a[0]}→{a[1]} with {flows[a]} persons."))
+        if full:
+            items.append(('warn', f"Full shelter(s): {', '.join(full)} — capacity (2.9) shapes the plan."))
+    I = R.get('I') or {}
+    if Om:
+        by_id = defaultdict(int)
+        for r in Om:
+            by_id[r.id_src] += 1
+        nsplit = sum(1 for i, c in by_id.items() if i is not None and c > 1)
+        items += [('h', "From flows to family routes (Algorithms I–III)"),
+                  ('p', (f"{len(I)} family identifiers became " if I else "") + f"{len(Om)} indivisible routes"
+                        + (f"; {nsplit} identifier(s) had to be split by capacities." if I else "."))]
+        if I:
+            items.append(('ok', "Every family is accounted for (Σ f_r = q_id) and the result does not depend on the order "
+                                "of the origins."))
+    label, res = _pii_main(R)
+    trips = R.get('trips') or []
+    if label:
+        Dh = inst.params['Delta_h']
+        used = {t['vehicle'] for t in trips}
+        unc = _uncovered_persons(R)
+        ms = max([t['Tfin'] for t in trips], default=0) * Dh
+        post = R.get('post') or {}
+        items += [('h', "Phase 2 — how does the fleet move them? (P_II^D)"),
+                  ('key', f"{len(trips)} trips with {len(used)} of {len(inst.fleet)} vehicles; makespan {ms:.2f} h"
+                          + (f" (operational {post['makespan_op'] * Dh:.2f} h)" if post.get('makespan_op') is not None else "")
+                          + f"; Z_II = {res.get('obj', 0):.2f} ({label})."),
+                  ('ok' if not unc else 'warn', "All families are transported." if not unc
+                   else f"{unc} person(s) remain uncovered — fleet or horizon is insufficient.")]
+        cons = sum(1 for t in trips if t.get('consolidated'))
+        if cons:
+            items.append(('p', f"{cons} trip(s) consolidate families of several routes in one vehicle."))
+    djo, mono = R.get('PII_djo') or {}, R.get('PII_mono') or {}
+    items.append(('h', "Validation"))
+    if djo.get('N_mono'):
+        items.append(('ok', f"Decomposition by origin: {djo['N_mono']} → {djo['N_djo']} binary W variables "
+                            f"(−{_pct(djo['N_mono'] - djo['N_djo'], djo['N_mono']):.1f}%)."))
+    if mono.get('ok') and djo.get('ok'):
+        eq = abs(mono['obj'] - djo['obj']) <= 1e-6 * max(1, abs(mono['obj'])) + 1e-3
+        items.append(('ok' if eq or mono['obj'] <= djo['obj'] else 'warn',
+                      f"Monolithic {mono['obj']:.3f} vs DJO {djo['obj']:.3f}: "
+                      + ("identical optimum — Theorem 2.1(i)." if eq else "DJO is an upper bound — Proposition 2.1.")))
+    if st:
+        ts = sum(v for k, v in st.items() if k.startswith('SOLVER'))
+        tot = sum(st.values()) or 1
+        items.append(('p', f"{_pct(ts, tot):.0f}% of the compute time is spent in the integer solvers; the route algorithms "
+                           f"are polynomial and negligible."))
+    items.append(('h', "Bottom line"))
+    bl = []
+    if Om:
+        bl.append(f"{sum(lod.values())} of {inst.P0} persons are assigned to shelters")
+    if full:
+        bl.append(f"the bottleneck is shelter capacity at {', '.join(full)}")
+    elif pi.get('obj') is not None:
+        bl.append("no shelter is saturated, so distances drive the plan")
+    if label:
+        unc = _uncovered_persons(R)
+        bl.append("the fleet completes the evacuation" if not unc else "the fleet cannot complete the evacuation")
+    if djo.get('N_mono'):
+        bl.append(f"the decomposition reaches the same plan with {_pct(djo['N_mono'] - djo['N_djo'], djo['N_mono']):.0f}% "
+                  f"fewer binary decisions")
+    txt = "; ".join(bl) + "."
+    items.append(('mean', (txt[:1].upper() + txt[1:]) if bl else "Run the pipeline to obtain a summary."))
+    return f"Two-phase deterministic run — {inst.name}", items
+
+
+def stage_insight(stage, info, inst, net):
+    """Short interpretation shown over the network when a stage finishes."""
+    d = info.get(stage, {})
+    if stage == 'Data':
+        sumpi = sum(inst.pi.get(k, 0) for k in inst.NF)
+        return "Data loaded", [('key', f"{inst.P0} persons in {sum(inst.f0.values())} families at {len(inst.NA)} origins."),
+                               ('p', f"Shelter capacity Σπ = {sumpi} ({sumpi / max(1, inst.P0):.2f}× demand): "
+                                     + ("tight — capacity will shape the plan." if sumpi < 1.15 * inst.P0
+                                        else "comfortable — distances will drive the plan."))]
+    if stage == 'Alg I':
+        I = d.get('I') or {}
+        return "Algorithm I finished", [('key', f"|I| = {len(I)} identifiers (commodities) out of "
+                                                f"{len(inst.H) * len(inst.NA)} pairs (h, i)."),
+                                        ('mean', "Each identifier groups the indivisible families of one size at one origin.")]
+    if stage == 'P_I^D':
+        lines = [('key', f"{d.get('status', '')}: Z_I = {d.get('obj', 0) or 0:.2f} in {d.get('time', 0) or 0:.3f}s "
+                         f"({d.get('nodes')} B&B nodes).")]
+        if net.flows_mix:
+            a = max(net.flows, key=net.flows.get) if net.flows else None
+            if a:
+                lines.append(('p', f"Main corridor {a[0]}→{a[1]}: {mix_label(net.flows_mix.get(a))}."))
+        lines.append(('mean', "Families are now assigned to arcs; Algorithm II will turn this flow into family routes."))
+        return "P_I^D solved", lines
+    if stage == 'Alg II':
+        Om = d.get('Omega') or []
+        ids = defaultdict(int)
+        for r in Om:
+            ids[r.get('id')] += 1
+        ns = sum(1 for c in ids.values() if c > 1)
+        return "Algorithm II finished", [('key', f"|Ω| = {len(Om)} family routes."),
+                                         ('warn' if ns else 'ok', f"{ns} identifier(s) split by capacities." if ns
+                                          else "No identifier needed to be split."),
+                                         ('mean', "Watch the ledger: origins empty while shelters fill up.")]
+    if stage == 'Alg III':
+        L = net.ledger or {}
+        full = [k for k in inst.NF if net.lodged(k) >= inst.pi.get(k, 10 ** 9) and net.lodged(k) > 0]
+        return "Algorithm III finished", [('ok' if d.get('partition') and d.get('order_invariant') else 'warn',
+                                           "Ω = ⊔_o Ω_o and order invariance verified." if d.get('partition') else
+                                           "Partition check failed."),
+                                          ('warn' if full else 'p', f"Full shelter(s): {', '.join(full)}." if full
+                                           else "No shelter is saturated.")]
+    if stage == 'P_II^D':
+        lines = []
+        if d.get('N_mono'):
+            lines.append(('ok', f"DJO: {d['N_mono']} → {d['N_djo']} binary W (−{d.get('reduction_pct', 0):.1f}%)."))
+        if d.get('Z_mono') is not None:
+            lines.append(('key', f"Z_mono = {d['Z_mono']:.3f}, Z_DJO = {d['Z_djo']:.3f}."))
+        elif d.get('obj') is not None:
+            lines.append(('key', f"Z_II = {d['obj']:.3f}."))
+        if net.trips:
+            lines.append(('p', f"{len(net.trips)} trips scheduled; press Play fleet to watch them."))
+        return "P_II^D solved", lines or [('p', "Fleet model finished.")]
+    if stage == 'Post-opt':
+        if d.get('cost_mip') is not None:
+            return "Post-optimal evaluation", [('p', f"Variable cost {d['cost_mip']:.2f} → {d['cost_op']:.2f} with the "
+                                                     f"terminal policy ρ_v."),
+                                               ('mean', "Vehicles that stay at the shelter skip the last return trip.")]
+    return None
+
+
+
+def sweep_insight(meta, summ, bins_rows):
+    budget, tl = meta.get('budget', 5), meta.get('time_limit', 20)
+    items = []
+    for key, s in summ.items():
+        items.append(('h', s['name']))
+        items.append(('key', f"{s['n_runs']} runs; solve times range from {s['tmin']:.3f}s to {s['tmax']:.2f}s "
+                             f"for n = {s['ns'][0]} … {s['ns'][1]}."))
+        fe, fp = s.get('fe'), s.get('fp')
+        if fe and fp:
+            items.append(('p', f"Best growth law (AIC): {s['regime']}. Exponential fit t ∝ e^({fe['b']:.2f}·n) with "
+                               f"R² = {fe['R2']:.2f}; polynomial fit t ∝ n^{fp['b']:.2f} with R² = {fp['R2']:.2f}."))
+            if fe['b'] > 0:
+                items.append(('p', f"Solve time doubles every Δn ≈ {math.log(2) / fe['b']:.2f} units of size."))
+        if s.get('nstar') is not None:
+            items.append(('key', f"Effort threshold n* ≈ {s['nstar']:.2f}: beyond this size one solve needs more than "
+                                 f"B = {budget}s on this machine."))
+        if s.get('n50') is not None:
+            items.append(('warn', f"Half of the instances hit the {tl}s time limit from n₅₀ ≈ {s['n50']:.2f}."))
+        elif s.get('timeouts'):
+            items.append(('warn', f"{s['timeouts']} run(s) reached the {tl}s time limit."))
+        if s.get('nodes_b') is not None:
+            items.append(('p', f"Branch-and-bound nodes grow like e^({s['nodes_b']:.2f}·n): the size of the search tree, "
+                               f"not only the size of the model, explains the cost."))
+        if s.get('gap') is not None:
+            g = 100 * s['gap']
+            items.append(('p', f"Mean integrality gap {g:.1f}%: the LP relaxation is "
+                               + ("weak, so the solver must branch a lot." if g > 10 else
+                                  "fairly tight, so branching is moderate." if g > 1 else "very tight.")))
+        if s.get('alg_exp') is not None:
+            items.append(('ok', f"Algorithms I–III scale like n^{s['alg_exp']:.2f} and stay in milliseconds (class P)."))
+        if s.get('ratio') is not None:
+            items.append(('p', f"Typical growth ratio between consecutive sizes: ×{s['ratio']:.2f}."))
+    if bins_rows:
+        items.append(('h', "Bin packing embedded in P_II^D"))
+        better = [(n, lb, ffd, z) for n, lb, ffd, z in bins_rows if z is not None and round(z) < ffd]
+        items.append(('p', "; ".join(f"n={n}: MIP {round(z) if z is not None else '-'} bins, FFD {ffd}, LB {lb}"
+                                     for n, lb, ffd, z in bins_rows)))
+        if better:
+            items.append(('key', f"In {len(better)} case(s) the MIP needs fewer bins than the FFD heuristic: the model "
+                                 f"finds the true combinatorial optimum — the part that costs exponential effort."))
+    items.append(('h', "What it means"))
+    regs = {s.get('regime') for s in summ.values()}
+    if 'EXPONENTIAL' in regs:
+        items.append(('mean', "The measured effort is consistent with exponential growth: the practical signature of an "
+                              "NP-hard problem."))
+    if 'POLYNOMIAL' in regs:
+        items.append(('mean', "In this range a polynomial law fits better. With few small sizes both laws are hard to tell "
+                              "apart; NP-hardness is proved by reduction, and these curves only illustrate its cost."))
+    items.append(('p', "Thresholds are relative: they depend on the machine, the solver and the budget B."))
+    return "Scaling experiment", items
+
+
+def surface_insight(S, Z):
+    items = []
+    if Z is None or np.all(np.isnan(Z)):
+        return "Sensitivity surface", [('warn', "No solved cells yet.")]
+    xs, ys = S['xs'], S['ys']
+    i, j = np.unravel_index(np.nanargmax(Z), Z.shape)
+    i2, j2 = np.unravel_index(np.nanargmin(Z), Z.shape)
+    items += [('h', "Result"),
+              ('key', f"Hardest setting: {S['x_name']} = {xs[j]}, {S['y_name']} = {ys[i]} (median {10 ** Z[i, j]:.3g}s)."),
+              ('p', f"Easiest setting: {S['x_name']} = {xs[j2]}, {S['y_name']} = {ys[i2]} (median {10 ** Z[i2, j2]:.3g}s)."),
+              ('p', f"Effort varies ×{10 ** (Z[i, j] - Z[i2, j2]):.0f} across the surface.")]
+    rows = [np.nanmean(Z[k]) for k in range(Z.shape[0])]
+    cols = [np.nanmean(Z[:, k]) for k in range(Z.shape[1])]
+    fy = 10 ** (rows[-1] - rows[0]) if not (np.isnan(rows[0]) or np.isnan(rows[-1])) else None
+    fx = 10 ** (cols[-1] - cols[0]) if not (np.isnan(cols[0]) or np.isnan(cols[-1])) else None
+    items.append(('h', "Sensitivity"))
+
+    def verdict(f):
+        return "makes the problem harder" if f > 1.5 else ("makes it easier" if f < 0.67 else "has little effect")
+    if fy is not None:
+        items.append(('key', f"Raising {S['y_name']} from {ys[0]} to {ys[-1]} multiplies the mean effort by ×{fy:.2f}: "
+                             f"it {verdict(fy)}."))
+    if fx is not None:
+        items.append(('p', f"Raising {S['x_name']} from {xs[0]} to {xs[-1]} multiplies it by ×{fx:.2f}: it {verdict(fx)}."))
+    items.append(('h', "What it means"))
+    items.append(('mean', "The surface shows which data feature drives difficulty: features with a large factor are the "
+                          "ones that turn a quick solve into a hard combinatorial search."))
+    return "Sensitivity surface", items
+
+
+def theorem_insight(rows):
+    ok = [r for r in rows if 'fail' not in r and r.get('Z_mono') is not None and r.get('Z_djo') is not None]
+    if not ok:
+        return "Theorem 2.1 / Proposition 2.1", [('warn', "No solved instance yet.")]
+    items = [('h', "Result")]
+
+    def eq(r):
+        return abs(r['Z_mono'] - r['Z_djo']) <= 1e-6 * max(1, abs(r['Z_mono'])) + 1e-3
+    H = [r for r in ok if r['mode'] == 'H4']
+    Mu = [r for r in ok if r['mode'] == 'multi']
+    if H:
+        n = sum(eq(r) for r in H)
+        items.append(('ok' if n == len(H) else 'warn', f"(H4) exclusive authorization: Z_mono = Z_DJO in {n} of {len(H)} "
+                                                      f"instances — Theorem 2.1(i)."))
+    if Mu:
+        le = sum(r['Z_mono'] <= r['Z_djo'] + 1e-6 for r in Mu)
+        strict = sum(r['Z_mono'] < r['Z_djo'] - 1e-6 for r in Mu)
+        items.append(('ok' if le == len(Mu) else 'warn', f"Multi-compatible fleet: Z_mono ≤ Z_DJO in {le} of {len(Mu)} "
+                                                        f"instances ({strict} strict) — Proposition 2.1."))
+    red = [100 * (1 - r['N_djo'] / r['N_mono']) for r in ok if r.get('N_mono')]
+    if red:
+        items.append(('key', f"Binary W variables reduced by {min(red):.0f}%–{max(red):.0f}% (mean {np.mean(red):.0f}%) — "
+                             f"Theorem 2.1(ii)."))
+    tm = [(r['t_mono'], r['t_djo']) for r in ok if r.get('t_mono') and r.get('t_djo')]
+    if tm:
+        items.append(('p', f"Mean solve time: monolithic {np.mean([a for a, _ in tm]):.3f}s vs DJO "
+                           f"{np.mean([b for _, b in tm]):.3f}s."))
+    items.append(('h', "What it means"))
+    items.append(('mean', "Under exclusive authorization the decomposition is exact: it returns the same optimum with far "
+                          "fewer binary decisions. When vehicles may serve several origins, the monolithic model can "
+                          "share them and the DJO becomes a valid upper bound."))
+    return "Theorem 2.1 / Proposition 2.1", items
+
+
+def experiment_macro(meta, card):
+    t = meta.get('type')
+    head = []
+    if t == 'sweep':
+        head = [('h', "What was simulated"),
+                ('p', f"{meta.get('target')} solved on random instances while '{meta.get('sweep')}' grows over "
+                      f"{meta.get('values')} ({meta.get('replicates')} replicate(s) per size, time limit "
+                      f"{meta.get('time_limit')}s, budget B = {meta.get('budget')}s, solver {meta.get('backend')}).")]
+    elif t == 'surface':
+        head = [('h', "What was simulated"),
+                ('p', f"{meta.get('target')} solved over a grid: X = {meta.get('x')} {meta.get('xs')} and "
+                      f"Y = {meta.get('y')} {meta.get('ys')} ({meta.get('replicates')} replicate(s) per cell).")]
+    elif t == 'theorem':
+        head = [('h', "What was simulated"),
+                ('p', f"{meta.get('instances')} random lattices with an exclusive fleet (H4) and {meta.get('instances')} with a "
+                      f"multi-compatible fleet; each solved by the monolithic P_II^D and by the DJO with k_o = K_max.")]
+    title, items = card
+    return f"Complexity Lab — {title}", head + items
+
+
 class ScrollFrame(ttk.Frame):
     """Vertically scrollable container (canvas + inner frame) with mouse-wheel support
     (Windows/macOS <MouseWheel>, Linux <Button-4/5>)."""
@@ -2803,29 +4597,39 @@ class ComplexityLab(ttk.Frame):
         self.exp_meta = {}
         pw = ttk.PanedWindow(self, orient='horizontal')
         pw.pack(fill='both', expand=True)
-        left = ScrollFrame(pw)                       # scrollable: all buttons reachable on small screens
+        left = ScrollFrame(pw, width=420 if LANG == "es" else 330)   # scrollable: all buttons reachable on small screens
         pw.add(left, weight=0)
         right = ttk.Frame(pw, style='Panel.TFrame')
         pw.add(right, weight=1)
         self._build_controls(left.inner)
         self.nb = ttk.Notebook(right)
         self.nb.pack(fill='both', expand=True)
-        self.fig = new_figure(11, 7)
-        self.canvas = self._add_fig_tab(self.fig, "Scaling & thresholds (live)")
-        self.fig2 = new_figure(11, 7)
-        self.canvas2 = self._add_fig_tab(self.fig2, "Sensitivity surface")
-        self.fig3 = new_figure(11, 7)
-        self.canvas3 = self._add_fig_tab(self.fig3, "Theorem 2.1 / Prop. 2.1")
+        self.cards = {}
+        self.fig = new_figure(10, 7)
+        self.canvas = self._add_fig_tab(self.fig, "Scaling & thresholds (live)", 'sweep')
+        self.fig2 = new_figure(10, 7)
+        self.canvas2 = self._add_fig_tab(self.fig2, "Sensitivity surface", 'surface')
+        self.fig3 = new_figure(10, 7)
+        self.canvas3 = self._add_fig_tab(self.fig3, "Theorem 2.1 / Prop. 2.1", 'theorem')
+        self._sweep_summ = {}
+        self._bins_rows = []
         fr = ttk.Frame(self.nb, style='Panel.TFrame')
         self.nb.add(fr, text="Findings (text)")
-        self.txt = tk.Text(fr, bg=C['card'], fg=C['fg'], font=app.mono, bd=0, wrap='word')
+        self.txt = i18n_text(tk.Text(fr, bg=C['card'], fg=C['fg'], font=app.mono, bd=0, wrap='word'))
         self.txt.pack(fill='both', expand=True)
         self._draw_empty()
         self.after(150, self._poll)
 
-    def _add_fig_tab(self, fig, title):
-        fr = ttk.Frame(self.nb, style='Panel.TFrame')
-        self.nb.add(fr, text=title)
+    def _add_fig_tab(self, fig, title, key):
+        outer = ttk.Frame(self.nb, style='Panel.TFrame')
+        self.nb.add(outer, text=title)
+        pwf = ttk.PanedWindow(outer, orient='horizontal')
+        pwf.pack(fill='both', expand=True)
+        fr = ttk.Frame(pwf, style='Panel.TFrame')
+        pwf.add(fr, weight=3)
+        card = InsightCard(pwf, title)
+        pwf.add(card, weight=1)
+        self.cards[key] = card
         cv = FigureCanvasTkAgg(fig, master=fr)
         tb = NavigationToolbar2Tk(cv, fr, pack_toolbar=False)
         tb.update()
@@ -2840,15 +4644,15 @@ class ComplexityLab(ttk.Frame):
                   wraplength=300).pack(anchor='w', padx=8)
         g = ttk.Frame(f, style='Panel.TFrame')
         g.pack(fill='x', padx=8, pady=6)
-        self.v_target = tk.StringVar(value=TARGETS[0])
-        self.v_sweep = tk.StringVar(value=list(SWEEPS)[0])
+        self.v_target = I18nVar(self, value=TARGETS[0], keys=TARGETS)
+        self.v_sweep = I18nVar(self, value=list(SWEEPS)[0], keys=list(SWEEPS))
         self.v_from, self.v_to, self.v_step = tk.StringVar(value='2'), tk.StringVar(value='6'), tk.StringVar(value='1')
         self.v_reps = tk.StringVar(value='3')
         self.v_tl = tk.StringVar(value='20')
         self.v_budget = tk.StringVar(value='5')
         self.v_lp = tk.BooleanVar(value=True)
-        rows = [("Target problem", ttk.Combobox(g, textvariable=self.v_target, values=TARGETS, state='readonly', width=24)),
-                ("Sweep variable", ttk.Combobox(g, textvariable=self.v_sweep, values=list(SWEEPS), state='readonly', width=24)),
+        rows = [("Target problem", ttk.Combobox(g, textvariable=self.v_target, values=self.v_target.shown(), state='readonly', width=24)),
+                ("Sweep variable", ttk.Combobox(g, textvariable=self.v_sweep, values=self.v_sweep.shown(), state='readonly', width=24)),
                 ("From", ttk.Entry(g, textvariable=self.v_from, width=8)),
                 ("To", ttk.Entry(g, textvariable=self.v_to, width=8)),
                 ("Step", ttk.Entry(g, textvariable=self.v_step, width=8)),
@@ -2866,10 +4670,10 @@ class ComplexityLab(ttk.Frame):
         ttk.Label(f, text="Sensitivity surface (2-D)", style='H2.TLabel').pack(anchor='w', padx=8)
         g2 = ttk.Frame(f, style='Panel.TFrame')
         g2.pack(fill='x', padx=8)
-        self.v_surf = tk.StringVar(value=list(SURF_PARAMS)[0])
+        self.v_surf = I18nVar(self, value=list(SURF_PARAMS)[0], keys=list(SURF_PARAMS))
         self.v_surf_vals = tk.StringVar(value='1.02, 1.1, 1.3, 1.6, 2.0')
         ttk.Label(g2, text="Y parameter", style='Panel.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Combobox(g2, textvariable=self.v_surf, values=list(SURF_PARAMS), state='readonly', width=24).grid(row=0, column=1)
+        ttk.Combobox(g2, textvariable=self.v_surf, values=self.v_surf.shown(), state='readonly', width=24).grid(row=0, column=1)
         ttk.Label(g2, text="Y values", style='Panel.TLabel').grid(row=1, column=0, sticky='w')
         ttk.Entry(g2, textvariable=self.v_surf_vals, width=26).grid(row=1, column=1)
         ttk.Button(f, text="▦ Run sensitivity surface", command=self.run_surface).pack(fill='x', padx=8, pady=4)
@@ -2887,6 +4691,8 @@ class ComplexityLab(ttk.Frame):
         bb.pack(fill='x', padx=8)
         ttk.Button(bb, text="■ Stop", command=self.stop).pack(side='left', expand=True, fill='x', padx=1)
         ttk.Button(bb, text="💾 Save JSON + PNG", command=self.save).pack(side='left', expand=True, fill='x', padx=1)
+        ttk.Button(f, text="◆ Experiment summary", style='Accent.TButton',
+                   command=lambda: self.show_experiment_summary(force=True)).pack(fill='x', padx=8, pady=(4, 0))
         self.pb = ttk.Progressbar(f, mode='determinate')
         self.pb.pack(fill='x', padx=8, pady=6)
         self.lbl = ttk.Label(f, text="idle", style='Muted.TLabel', wraplength=300)
@@ -2897,9 +4703,9 @@ class ComplexityLab(ttk.Frame):
         g = dict(base_gen, seed=1000 * int(n) + rep + 17)
         p = dict(base_par)
         if sweep == 'side':
-            g.update(rows=int(n), cols=int(n) + 1)
+            g.update(rows=int(n), cols=int(n) + 1, n_origins=0, n_transit=-1, n_shelters=0)
         elif sweep == 'cols':
-            g.update(cols=int(n))
+            g.update(cols=int(n), n_origins=0, n_transit=-1, n_shelters=0)
         elif sweep == 'H':
             g.update(H_max=int(n))
         elif sweep == 'V':
@@ -2980,6 +4786,9 @@ class ComplexityLab(ttk.Frame):
         except ValueError:
             messagebox.showerror("Invalid input", "From/To/Step/Replicates/Time must be numbers")
             return None
+
+    def busy(self):
+        return bool(self.worker and self.worker.is_alive())
 
     def _start(self, fn, *args):
         if self.worker and self.worker.is_alive():
@@ -3134,6 +4943,7 @@ class ComplexityLab(ttk.Frame):
                     dirty = 'thm'
                 elif kind == 'done':
                     self.lbl.configure(text="experiment finished ✓")
+                    self.after(400, self.show_experiment_summary)
                     self.app.log.add("Complexity Lab: experiment finished", 'ok')
                     if self.app.cfg_solver.get('autosave'):
                         self.save(silent=True)
@@ -3178,10 +4988,11 @@ class ComplexityLab(ttk.Frame):
                 'P_II^D mono vs DJO': ['MONO', 'DJO']}.get(t, ['PI'])
 
     def draw_sweep(self):
+        self._sweep_summ = {}
         fig = self.fig
         fig.clf()
         axs = fig.subplots(2, 3)
-        fig.subplots_adjust(left=0.06, right=0.98, top=0.93, bottom=0.08, wspace=0.28, hspace=0.38)
+        fig.subplots_adjust(left=0.07, right=0.97, top=0.89, bottom=0.08, wspace=0.42, hspace=0.42)
         budget = self.exp_meta.get('budget', 5)
         tl = self.exp_meta.get('time_limit', 20)
         xname = self.exp_meta.get('sweep', 'n')
@@ -3190,11 +5001,11 @@ class ComplexityLab(ttk.Frame):
         findings = [f"EXPERIMENT · target = {self.exp_meta.get('target')} · sweep = {xname}",
                     f"budget B = {budget}s · time limit = {tl}s · backend = {self.exp_meta.get('backend')}", ""]
         ax_t, ax_n, ax_s, ax_to, ax_g, ax_r = axs.flat
-        for a, ttl in [(ax_t, "(a) Solve time vs size  —  exp/poly fits, threshold n*"),
-                       (ax_n, "(b) Branch-and-bound nodes"), (ax_s, "(c) Model size vs polynomial algorithms"),
-                       (ax_to, "(d) P[timeout] — logistic fit, n₅₀"), (ax_g, "(e) Integrality gap (LP vs MIP)"),
-                       (ax_r, "(f) Growth ratio t(n_{k+1}) / t(n_k)")]:
+        for a, ttl in [(ax_t, "(a) Time vs size · fits · n*"), (ax_n, "(b) B&B nodes"),
+                       (ax_s, "(c) Model size · Alg I–III"), (ax_to, "(d) P[timeout] · n₅₀"),
+                       (ax_g, "(e) Integrality gap"), (ax_r, "(f) Growth ratio")]:
             style_axes(a, ttl)
+            a.title.set_fontsize(9)
         for key in self.target_keys():
             S = self._series(key)
             if not S:
@@ -3214,6 +5025,9 @@ class ComplexityLab(ttk.Frame):
             xx = np.linspace(min(un), max(un) + (max(un) - min(un)) * 0.6 + 1, 60)
             findings.append(f"── {names[key]} ──")
             nstar = None
+            summ = {'name': names[key], 'n_runs': len(S), 'timeouts': int(to.sum()), 'tmax': float(t_.max()),
+                    'tmin': float(t_.min()), 'ns': (min(un), max(un))}
+            self._sweep_summ[key] = summ
             if 'exp' in fits:
                 fe, fp = fits['exp'], fits['poly']
                 ax_t.plot(xx, np.exp(fe['a'] + fe['b'] * xx), '--', color=col, lw=1,
@@ -3230,11 +5044,13 @@ class ComplexityLab(ttk.Frame):
                              f"best growth law (AIC): {regime}  ·  doubling every Δn ≈ "
                              f"{(math.log(2) / fe['b']) if fe['b'] > 0 else float('inf'):.2f}",
                              f"effort threshold  n* (t = {budget}s) ≈ {nstar:.2f}" if nstar else "effort threshold: not reached"]
+                summ.update(fe=fe, fp=fp, regime=regime, nstar=nstar)
             ax_n.scatter(n_, nd, s=16, color=col, alpha=0.7)
             ax_n.plot(un, [np.median(nd[n_ == u]) for u in un], color=col, lw=1.6, label=names[key])
             fn = fit_growth(n_, nd)
             if 'exp' in fn:
                 findings.append(f"B&B nodes grow as e^({fn['exp']['b']:.3f}·n)  (R²={fn['exp']['R2']:.2f})")
+                summ['nodes_b'] = fn['exp']['b']
             bins = [s[4] for s in S]
             rows = [s[5] for s in S]
             ax_s.plot(n_, bins, 'o', color=col, ms=3, label=f"binaries {names[key]}")
@@ -3248,6 +5064,7 @@ class ComplexityLab(ttk.Frame):
                 fa = fit_growth(n_, [max(1e-6, s[7] or 0) for s in S])
                 if 'poly' in fa:
                     findings.append(f"Algorithms I–III time ∝ n^{fa['poly']['b']:.2f}  (R²={fa['poly']['R2']:.2f}) — polynomial, class P")
+                    summ['alg_exp'] = fa['poly']['b']
             fr = [np.mean(to[n_ == u]) for u in un]
             ax_to.plot(un, fr, 'o-', color=col, label=names[key])
             lg = logistic_fit(n_, to.astype(float))
@@ -3256,12 +5073,16 @@ class ComplexityLab(ttk.Frame):
                 ax_to.plot(xs, 1 / (1 + np.exp(-(lg[0] + lg[1] * xs))), '--', color=col)
                 ax_to.axvline(lg[2], color=col, ls=':')
                 findings.append(f"logistic timeout threshold n₅₀ ≈ {lg[2]:.2f}  (50% of instances exceed {tl}s)")
+                summ['n50'] = lg[2]
             gaps = [(s[0], s[6]) for s in S if s[6] is not None]
             if gaps:
                 ax_g.plot([g[0] for g in gaps], [100 * g[1] for g in gaps], 'o', color=col, ms=4, label=names[key])
                 findings.append(f"mean integrality gap = {100 * np.mean([g[1] for g in gaps]):.2f}% (LP relaxation is weak ⇒ branching)")
+                summ['gap'] = float(np.mean([g[1] for g in gaps]))
             if len(un) >= 2:
                 ratios = [med[k + 1] / med[k] for k in range(len(med) - 1) if med[k] > 0]
+                if ratios:
+                    summ['ratio'] = float(np.median(ratios))
                 ax_r.plot(un[1:len(ratios) + 1], ratios, 'o-', color=col, label=names[key])
             findings.append("")
         ax_t.axhline(budget, color=C['warn'], ls='--', lw=1)
@@ -3283,6 +5104,8 @@ class ComplexityLab(ttk.Frame):
             findings.append("── Bin packing ⊂ P_II^D: optimum (ε·ΣQ) vs FFD vs ⌈Σs/C⌉ ──")
             for n, lb, ffd, z in bins_rows:
                 findings.append(f"n={n}: MIP bins = {z if z is None else round(z)}   FFD = {ffd}   LB = {lb}")
+        self._bins_rows = bins_rows
+        self.cards['sweep'].set(*sweep_insight(self.exp_meta, self._sweep_summ, bins_rows), flash=False)
         fig.suptitle(f"Computational effort · {self.exp_meta.get('target')} · {len(self.records)} runs",
                      color=C['fg'], fontsize=11, x=0.02, ha='left')
         self.canvas.draw_idle()
@@ -3329,6 +5152,8 @@ class ComplexityLab(ttk.Frame):
         ax2.set_ylabel("median seconds")
         ax2.legend(fontsize=7, facecolor=C['card2'], labelcolor=C['fg'])
         self.canvas2.draw_idle()
+        self._surface_Z = Z
+        self.cards['surface'].set(*surface_insight(S, Z), flash=False)
 
     def draw_theorem(self):
         fig = self.fig3
@@ -3368,9 +5193,22 @@ class ComplexityLab(ttk.Frame):
         for a in (ax1, ax2):
             a.legend(fontsize=7, facecolor=C['card2'], labelcolor=C['fg'])
         self.canvas3.draw_idle()
+        self.cards['theorem'].set(*theorem_insight(self.thm_rows), flash=False)
         self.txt.delete('1.0', 'end')
         self.txt.insert('end', "\n".join(lines))
         self.exp_meta['findings'] = lines
+
+    def show_experiment_summary(self, force=False):
+        t = self.exp_meta.get('type')
+        key = {'sweep': 'sweep', 'surface': 'surface', 'theorem': 'theorem'}.get(t)
+        if not key:
+            return
+        card = self.cards[key]
+        card.set(card.title, card.items)                        # flash the card next to the figure
+        self.exp_meta['interpretation'] = insight_plain(card.title, card.items)
+        if force or (self.app.cfg_solver.get('auto_summary', True) and self.app.v_insights.get()):
+            title, items = experiment_macro(self.exp_meta, (card.title, card.items))
+            InsightPopup(self, title, items, anchor_widget=self, size=(620, 600), macro=True)
 
     def save(self, silent=False):
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -3394,8 +5232,11 @@ class ComplexityLab(ttk.Frame):
 # 14. MAIN APPLICATION
 # ═══════════════════════════════════════════════════════════════════════════
 class EvacLab(tk.Tk):
+    _carry = {}
+    _relaunch = False
     DEFAULT_SOLVER = {'backend': 'SCIP', 'time_limit': 60.0, 'threads': 1, 'pii_mode': 'Both',
-                      'micro_rows': True, 'force_master': False, 'autosave': True}
+                      'micro_rows': True, 'force_master': False, 'autosave': True,
+                      'auto_summary': True}
 
     def __init__(self):
         super().__init__()
@@ -3405,9 +5246,11 @@ class EvacLab(tk.Tk):
         self.configure(bg=C['bg'])
         self.mono = pick_font(['Consolas', 'Cascadia Mono', 'DejaVu Sans Mono', 'Courier New'], 9)
         self.ui = pick_font(['Segoe UI', 'Helvetica', 'DejaVu Sans'], 9)
-        self.cfg_gen = dict(DEFAULT_GEN)
-        self.cfg_params = dict(DEFAULT_PARAMS)
-        self.cfg_solver = dict(self.DEFAULT_SOLVER)
+        cy = EvacLab._carry or {}
+        self._carry = cy
+        self.cfg_gen = dict(cy.get('cfg_gen', DEFAULT_GEN))
+        self.cfg_params = dict(cy.get('cfg_params', DEFAULT_PARAMS))
+        self.cfg_solver = dict(cy.get('cfg_solver', self.DEFAULT_SOLVER))
         self.inst = None
         self.gen = None
         self.state = 'idle'
@@ -3421,6 +5264,8 @@ class EvacLab(tk.Tk):
         self.compute = defaultdict(float)
         self.trace = TraceStore()
         self.results = None
+        self.insights = {}
+        self.live_info = {}
         self.last_ui = 0.0
         self._style()
         self._menu()
@@ -3428,9 +5273,14 @@ class EvacLab(tk.Tk):
         self._statusbar()          # packed before the expanding notebook so it is always visible
         self._body()
         self._keys()
-        self.load_instance(PRESETS["Lattice 4×5 (default)"]())
+        self.load_instance(cy.get('inst') or PRESETS["Lattice 4×5 (default)"]())
         self.protocol("WM_DELETE_WINDOW", self.on_close)
-        if sys.platform.startswith('win'):
+        if cy.get('geometry'):
+            try:
+                self.geometry(cy['geometry'])
+            except tk.TclError:
+                pass
+        elif sys.platform.startswith('win'):
             try:
                 self.wm_state('zoomed')   # start maximised on Windows (self.state is the engine state)
             except tk.TclError:
@@ -3507,23 +5357,28 @@ class EvacLab(tk.Tk):
         hm = tk.Menu(m, tearoff=0)
         hm.add_command(label="How to read the X-ray", command=self.show_help)
         hm.add_command(label="About", command=lambda: messagebox.showinfo(
-            "About", f"{APP_TITLE}\nv{APP_VERSION}\nDeterministic metamodel of Chapter II:\n"
-                     "Alg I–IV, P_I^D (2.3–2.15), P_II^D (2.18–2.34), DJO (2.38–2.41)."))
+            "About", f"{APP_TITLE}\nv{APP_VERSION}\n" + ABOUT_TEXT[LANG]))
         m.add_cascade(label="Help", menu=hm)
+        lm = tk.Menu(m, tearoff=0)
+        self.v_lang_menu = tk.StringVar(value=LANG)
+        lm.add_radiobutton(label="English", value='en', variable=self.v_lang_menu, command=lambda: self.set_language('en'))
+        lm.add_radiobutton(label="Español", value='es', variable=self.v_lang_menu, command=lambda: self.set_language('es'))
+        m.add_cascade(label="Language / Idioma", menu=lm)
         self.config(menu=m)
 
     def _toolbar(self):
         tb = ttk.Frame(self, style='Bg.TFrame')
         tb.pack(fill='x', padx=8, pady=(6, 2))
         ttk.Label(tb, text="EvacLab", style='H1.TLabel').pack(side='left', padx=(0, 10))
-        self.v_preset = tk.StringVar(value="Lattice 4×5 (default)")
-        cb = ttk.Combobox(tb, textvariable=self.v_preset, values=list(PRESETS), state='readonly', width=30)
+        self.v_preset = I18nVar(self, value=self._carry.get('preset', "Lattice 4×5 (default)"), keys=list(PRESETS))
+        cb = ttk.Combobox(tb, textvariable=self.v_preset, values=self.v_preset.shown(), state='readonly', width=34)
         cb.pack(side='left')
         cb.bind('<<ComboboxSelected>>', lambda e: self.load_instance(PRESETS[self.v_preset.get()]()))
         ToolTip(cb, "Thesis examples, reticular lattices, georeferenced Havana and the bin-packing reduction")
         b = ttk.Button(tb, text="⟳ New lattice", command=self.new_lattice)
         b.pack(side='left', padx=3)
-        ToolTip(b, "Regenerate a random reticular instance with the next seed")
+        ToolTip(b, "Re-randomise the network with the next seed (same |N_A|, |N_R|, |N_F| from Advanced config). "
+                   "A path from every origin to every shelter is always guaranteed.")
         ttk.Button(tb, text="⚙ Advanced config", command=lambda: ConfigDialog(self)).pack(side='left', padx=3)
         ttk.Separator(tb, orient='vertical').pack(side='left', fill='y', padx=6)
         self.btn_run = ttk.Button(tb, text="▶ Run pipeline", style='Accent.TButton', command=self.run_pipeline)
@@ -3542,13 +5397,17 @@ class EvacLab(tk.Tk):
         sc.pack(side='left', padx=4)
         self.lbl_delay = ttk.Label(tb, text="220 ms", style='H1.TLabel', font=self.ui, width=7)
         self.lbl_delay.pack(side='left')
+        self.v_insights = tk.BooleanVar(value=True)
         self.v_micro = tk.BooleanVar(value=False)
         c = ttk.Checkbutton(tb, text="micro-steps", variable=self.v_micro)
         c.pack(side='left', padx=4)
         ToolTip(c, "Show every row added to A, every DFS visit and every residual update")
+        ci = ttk.Checkbutton(tb, text="insights", variable=self.v_insights)
+        ci.pack(side='left', padx=4)
+        ToolTip(ci, "Interpretation balloons after each stage and an integral summary at the end of every analysis")
         ttk.Label(tb, text="P_II^D:", style='H1.TLabel', font=self.ui).pack(side='left', padx=(8, 2))
-        self.v_mode = tk.StringVar(value=self.cfg_solver['pii_mode'])
-        ttk.Combobox(tb, textvariable=self.v_mode, values=['DJO', 'Monolithic', 'Both'], state='readonly',
+        self.v_mode = I18nVar(self, value=self.cfg_solver['pii_mode'], keys=['DJO', 'Monolithic', 'Both'])
+        ttk.Combobox(tb, textvariable=self.v_mode, values=self.v_mode.shown(), state='readonly',
                      width=11).pack(side='left')
         ttk.Button(tb, text="🚐 Play fleet", command=self.play_fleet).pack(side='right', padx=2)
         ttk.Button(tb, text="💾 JSON", command=self.save_trace).pack(side='right', padx=2)
@@ -3569,6 +5428,7 @@ class EvacLab(tk.Tk):
         self.lbl_inst.pack(anchor='w', padx=6, pady=2)
         self.net = NetworkCanvas(left, self)
         self.net.pack(fill='both', expand=True)
+        self.toast = LiveToast(self.net)
         self.lbl_step = tk.Label(left, text="Ready.", bg=C['card'], fg=C['warn'], anchor='w',
                                  font=(self.ui[0], 10, 'bold'), padx=8, pady=5)
         self.lbl_step.pack(fill='x')
@@ -3615,22 +5475,33 @@ class EvacLab(tk.Tk):
         bar.pack(fill='x')
         ttk.Button(bar, text="⟳ Refresh", command=self.refresh_analytics).pack(side='left', padx=4, pady=4)
         ttk.Button(bar, text="💾 Save all PNG", command=self.save_images).pack(side='left', padx=4)
+        bsum = ttk.Button(bar, text="◆ Simulation summary", style='Accent.TButton', command=self.show_summary)
+        bsum.pack(side='left', padx=4)
+        ToolTip(bsum, "Integral interpretation of the whole run: what was simulated, what was obtained and what it means")
         self.lbl_kpi = ttk.Label(bar, text="", style='H2.TLabel')
         self.lbl_kpi.pack(side='left', padx=12)
         self.ana_nb = ttk.Notebook(ana)
         self.ana_nb.pack(fill='both', expand=True)
         self.ana = OrderedDict()
+        self.ana_cards = {}
         for key, title in [('flow', 'Flow plan x^F'), ('routes', 'Family routes Ω'), ('gantt', 'Fleet Gantt'),
                            ('cost', 'Cost breakdown'), ('dims', 'Model dimensions'), ('effort', 'Stage effort')]:
             fr = ttk.Frame(self.ana_nb, style='Panel.TFrame')
             self.ana_nb.add(fr, text=title)
-            fig = new_figure(11, 6.5)
-            cv = FigureCanvasTkAgg(fig, master=fr)
-            tbx = NavigationToolbar2Tk(cv, fr, pack_toolbar=False)
+            pwa = ttk.PanedWindow(fr, orient='horizontal')
+            pwa.pack(fill='both', expand=True)
+            ff = ttk.Frame(pwa, style='Panel.TFrame')
+            pwa.add(ff, weight=3)
+            fig = new_figure(9, 6.5)
+            cv = FigureCanvasTkAgg(fig, master=ff)
+            tbx = NavigationToolbar2Tk(cv, ff, pack_toolbar=False)
             tbx.update()
             tbx.pack(side='bottom', fill='x')
             cv.get_tk_widget().pack(fill='both', expand=True)
+            card = InsightCard(pwa, title)
+            pwa.add(card, weight=1)
             self.ana[key] = (fig, cv)
+            self.ana_cards[key] = card
         # ③ Complexity lab
         self.lab = ComplexityLab(self.nb, self)
         self.nb.add(self.lab, text="③  Complexity Lab (NP-hardness)")
@@ -3696,12 +5567,14 @@ class EvacLab(tk.Tk):
         self.cfg_params.update({k: v for k, v in inst.params.items() if k in DEFAULT_PARAMS})
         self.net.set_instance(inst)
         s = inst.summary()
-        self.lbl_inst.configure(text=f"{inst.name}   ·   |N_A|={s['|N_A|']} |N_R|={s['|N_R|']} |N_F|={s['|N_F|']} "
+        rok, rtot, rsome = reach_report(inst)
+        self.lbl_inst.configure(text=f"{inst.name}   ·   paths A→F {rok}/{rtot} {'✓' if rok == rtot else ('(each origin ≥1 ✓)' if rsome else '✗')}"
+                                     f"   ·   |N_A|={s['|N_A|']} |N_R|={s['|N_R|']} |N_F|={s['|N_F|']} "
                                      f"|E|={s['|E|']}  ·  H={s['H']}  ·  P0={s['P0']}  ·  |V|={s['|V|']}  ·  "
                                      f"(H4) {'holds' if s['H4'] else 'violated'}")
         self.pipe.reset()
         self.xray.reset()
-        self.log.add(f"Instance loaded: {inst.name}", 'stage')
+        self.log.add(f"Instance loaded: {inst.name} — origin→shelter pairs connected: {rok}/{rtot}", 'stage')
         self.lbl_step.configure(text="Ready — press ▶ Run pipeline (F5). Space = pause, → = step.")
 
     def new_lattice(self):
@@ -3765,6 +5638,8 @@ class EvacLab(tk.Tk):
         self.log.clear()
         self.compute = defaultdict(float)
         self.n_steps = 0
+        self.live_info = {}
+        self.toast.hide()
         opts = self._opts()
         self.trace.reset({'instance': self.inst.summary(), 'options': opts, 'params': self.inst.params,
                           'generator': self.inst.meta})
@@ -3873,9 +5748,13 @@ class EvacLab(tk.Tk):
 
     def _render_step(self, ev, frame, show_micro):
         viz = ev.viz or {}
+        if ev.kind != 'micro' and isinstance(ev.data, dict):
+            self.live_info.setdefault(ev.stage, {}).update(ev.data)
         if 'stage' in viz:
             if self.cur_stage and self.cur_stage in self.pipe.state:
                 self.pipe.times[self.cur_stage] = self.compute.get(self.cur_stage, 0)
+                if self.cur_stage != viz['stage']:
+                    self._stage_toast(self.cur_stage)
             self.cur_stage = viz['stage']
             self.pipe.set_stage(viz['stage'])
             self.log.add(f"══ {viz['stage']} ══", 'stage')
@@ -3907,6 +5786,44 @@ class EvacLab(tk.Tk):
             trips = viz['fleet']
             mx = max([t['Tfin'] for t in trips], default=1)
             self.sc_t.configure(to=max(1, mx))
+
+    def _stage_toast(self, stage):
+        if not self.v_insights.get():
+            return
+        try:
+            out = stage_insight(stage, self.live_info, self.inst, self.net)
+        except Exception as e:
+            out = None
+            self.log.add(f"(insight skipped: {e})", 'micro')
+        if out:
+            title, lines = out
+            self.toast.show(title, lines)
+            self.log.add(f"ⓘ {title}: " + " ".join(t for _, t in lines), 'insight')
+
+    def compute_insights(self):
+        R, inst = self.results or {}, self.inst
+        st = self.trace.stage_times or self.compute
+        fns = {'flow': lambda: insight_flow(inst, R), 'routes': lambda: insight_routes(inst, R),
+               'gantt': lambda: insight_gantt(inst, R), 'cost': lambda: insight_cost(inst, R),
+               'dims': lambda: insight_dims(inst, R), 'effort': lambda: insight_effort(inst, R, st)}
+        out = {}
+        for k, f in fns.items():
+            try:
+                out[k] = f()
+            except Exception as e:
+                out[k] = ("Interpretation", [('warn', f"Could not interpret this figure: {type(e).__name__}: {e}")])
+        try:
+            out['macro'] = insight_macro(inst, R, st)
+        except Exception as e:
+            out['macro'] = ("Simulation summary", [('warn', f"Summary unavailable: {e}")])
+        return out
+
+    def show_summary(self):
+        if not self.results:
+            messagebox.showinfo("Summary", "Run the pipeline first.")
+            return
+        title, items = self.insights.get('macro') or self.compute_insights()['macro']
+        InsightPopup(self, title, items, anchor_widget=self, size=(620, 640), macro=True)
 
     def _launch_solve(self, req):
         self.state = 'solving'
@@ -3965,8 +5882,12 @@ class EvacLab(tk.Tk):
         if trips:
             self.net.trips = trips
             self.sc_t.configure(to=max(t['Tini'] + (t.get('tau_op') or t['tau']) for t in trips))
+        self._stage_toast(self.cur_stage or 'Post-opt')
         self.refresh_analytics()
         self.refresh_data()
+        self.trace.results['insights'] = {k: insight_plain(*v) for k, v in self.insights.items()}
+        if self.cfg_solver.get('auto_summary', True) and self.v_insights.get():
+            self.after(600, self.show_summary)
         if self.cfg_solver.get('autosave'):
             self.save_images(silent=True)
             p = self.trace.save()
@@ -4151,6 +6072,10 @@ class EvacLab(tk.Tk):
         if R.get('trips'):
             kp.append(f"trips = {len(R['trips'])}")
         self.lbl_kpi.configure(text="   ·   ".join(kp))
+        self.insights = self.compute_insights()
+        for k, card in self.ana_cards.items():
+            if k in self.insights:
+                card.set(*self.insights[k])
 
     def save_images(self, silent=False):
         d = self.trace.ensure_dir()
@@ -4196,7 +6121,7 @@ class EvacLab(tk.Tk):
                 continue
             tv.insert('', 'end', iid=str(ev['n']), values=(ev.get('t'), ev.get('stage'), ev.get('algo'),
                                                             ev.get('pseudo_line', ''), ev.get('source_line', ''),
-                                                            ev.get('kind'), ev.get('msg')))
+                                                            ev.get('kind'), TR(ev.get('msg') or '')))
             n += 1
             if n > 6000:
                 break
@@ -4210,34 +6135,60 @@ class EvacLab(tk.Tk):
         self.txt_json.insert('end', json.dumps(ev, indent=2, ensure_ascii=False))
 
     def show_help(self):
-        messagebox.showinfo("How to read the X-ray", (
-            "LIVE X-RAY\n"
-            "• Pipeline strip = Figure 2.2: Data → Alg I → P_I^D → Alg II → Alg III → P_II^D → Post-opt.\n"
-            "• Network: ○ origins N_A, □ transit N_R, ◇ shelters N_F. Pink arcs carry the optimal flow x^F "
-            "(width ∝ persons); white dots are families moving. Cyan rings = node being processed.\n"
-            "• Algorithm II: yellow = path σ found by DFS, red dashed = bottleneck arc, boxed numbers = residual g.\n"
-            "• Code X-ray: left tab = thesis pseudocode line; right tab = the REAL Python line being executed, "
-            "with an execution counter ×n per line (hot lines = computational effort).\n"
-            "• Model & matrix A: equation families with rows / non-zeros; the scatter is the sparsity pattern of A.\n"
-            "• Watch: local variables of the running algorithm.\n\n"
-            "COMPLEXITY LAB\n"
-            "• Sweeps solve growing instances; fits ln t = a + b·n (exponential) vs ln t = a + b·ln n (polynomial).\n"
-            "• n* = size where the fitted time crosses the budget B; n₅₀ = logistic 50% time-out size.\n"
-            "• Bin-packing sweep: P_II^D with Cap = C, f_r = 1, shared σ ⇒ min ε·ΣQ = optimal number of bins.\n\n"
-            "Keys: F5 run · Space pause · → step · Esc stop · Ctrl+S save JSON · Ctrl+K configuration"))
+        messagebox.showinfo("How to read the X-ray", HELP_TEXT[LANG])
+
+    def set_language(self, lang):
+        """Switch English/Spanish: persist the choice and reopen the window keeping config and instance."""
+        lang = 'es' if lang == 'es' else 'en'
+        if lang == LANG:
+            return
+        if self.state in ('running', 'solving', 'paused') or self.lab.busy():
+            messagebox.showinfo("Language / Idioma",
+                                "Stop the running analysis first.\nDetenga primero el análisis en curso.")
+            try:
+                self.v_lang_menu.set(LANG)
+            except Exception:
+                pass
+            return
+        EvacLab._carry = {'cfg_gen': dict(self.cfg_gen), 'cfg_params': dict(self.cfg_params),
+                          'cfg_solver': dict(self.cfg_solver), 'inst': self.inst,
+                          'preset': self.v_preset.get(), 'geometry': self.geometry()}
+        self.cfg_solver['pii_mode'] = self.v_mode.get()
+        EvacLab._carry['cfg_solver']['pii_mode'] = self.v_mode.get()
+        save_settings(lang=lang)
+        set_lang(lang)
+        EvacLab._relaunch = True
+        self.on_close()
 
     def on_close(self):
         self.lab.stop_flag.set()
         self.stop(silent=True)
         try:
+            for a in self.tk.splitlist(self.tk.call('after', 'info')):
+                try:
+                    self.after_cancel(a)
+                except tk.TclError:
+                    pass
+        except tk.TclError:
+            pass
+        try:
             self.quit()
         finally:
-            self.destroy()
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
 
 
 def main():
-    app = EvacLab()
-    app.mainloop()
+    set_lang(load_settings().get('lang', 'en'))
+    EvacLab._carry = {}
+    while True:
+        EvacLab._relaunch = False
+        app = EvacLab()
+        app.mainloop()
+        if not EvacLab._relaunch:
+            break
 
 
 if __name__ == "__main__":

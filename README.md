@@ -26,6 +26,7 @@ Demand f0(h,i) ──Alg I──► I ──P_I^D──► x^F ──Alg II─�
 - **Live X-ray:** highlights the active line of the thesis pseudocode and the actual Python line being executed, with an execution counter per line.
 - **Multicommodity view and live ledger:** each arc shows its flow as `q×h` (q families of size h). Each origin shows the families still waiting per size, and each shelter shows `lodged/π` filling up in real time, during Algorithm II or with **Play flow x^F**.
 - **Animated reticular network:** shows family flows, Algorithm II paths and bottlenecks, family routes, and fleet playback over time.
+- **Automatic interpretation:** each figure has an insight card next to it, computed from the actual results (binding capacities, main corridors, load factors, cost drivers, decomposition gains, growth laws). Interpretation balloons appear as each stage finishes, and an integral summary window explains the essence of every run and experiment.
 - **Model radiography:** shows each constraint family with its row count and builds the sparsity pattern of the constraint matrix A live.
 - **Complexity lab:**
   - Scaling sweeps with exponential vs. polynomial fits (AIC), the effort threshold n* and the logistic time-out threshold n₅₀.
@@ -33,11 +34,20 @@ Demand f0(h,i) ──Alg I──► I ──P_I^D──► x^F ──Alg II─�
   - Numerical verification of Theorem 2.1 and Proposition 2.1.
   - A bin-packing reduction embedded in P_II^D.
 - **Data:** every step is stored as JSON (`trace.json`, `experiment.json`) and every stage is rendered as PNG images.
+- **Configurable networks:** set the number of origins, transit nodes and shelters. The **New lattice** button re-randomises the links while always guaranteeing a path from every origin to every shelter, and the instance header verifies it.
 - **Built-in cases:** thesis Examples 2.1, 2.2 (cases A and B) and 2.4, a georeferenced Havana network, and random lattice instances.
 
 | Algorithm II, live | Theorem 2.1 verification |
 |---|---|
 | ![Alg II](docs/img/ex22B_alg2.png) | ![Theorem 2.1](docs/img/lab_theorem.png) |
+
+## Interface language (English / Spanish)
+
+The whole platform is available in **English** and **Spanish**: labels, menus, tool-tips, pseudocode,
+step messages, automatic interpretations, figures (titles, axes, legends, tick labels), saved PNG images
+and the JSON trace. Choose the language in **⚙ Advanced config → Solver & visualization → Language / Idioma**
+or in the **Language / Idioma** menu. The window reopens in the new language keeping the configuration and
+the current instance; the choice is stored in `EvacLab_settings.json` next to the script.
 
 ## Installation
 
