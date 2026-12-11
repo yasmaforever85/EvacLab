@@ -848,17 +848,25 @@ def gen_PI(inst, I, opts):
         yield Step('PI', 13, S, f"P_I^D status {res['status']} — no flow plan", res, kind='error')
         return res
     flows = defaultdict(int)
+    flows_mix = defaultdict(lambda: defaultdict(int))     # arc → {h: families}  (multicommodity view)
     for (idn, i, j), q in res['X'].items():
         flows[(i, j)] += q * I[idn]['h']
+        flows_mix[(i, j)][I[idn]['h']] += q
+    flows_mix = {a: dict(m) for a, m in flows_mix.items()}
     act = [j for j, v in res['Y'].items() if v]
     yield Step('PI', 13, S, f"{res['status']}  Z_I = {res['obj']:.2f}  "
                f"(transport {res['cost_transport']:.2f} + fixed {res['cost_fixed']:.2f}) "
                f"in {res['time']:.3f}s, B&B nodes = {res['nodes']}",
                {k: res[k] for k in ('status', 'obj', 'bound', 'time', 'nodes', 'iterations', 'dims')},
-               viz={'flows': dict(flows), 'node_on': act})
+               viz={'flows': dict(flows), 'flows_mix': flows_mix, 'node_on': act})
+    for (i, j), m in sorted(flows_mix.items(), key=lambda t: (natkey(t[0][0]), natkey(t[0][1]))):
+        yield Step('PI', 14, S, f"arc {i}→{j}: {mix_label(m)}", {'arc': f"{i}->{j}", 'mix': m},
+                   kind='micro', viz={'node_pulse': j})
     yield Step('PI', 14, S, f"x^F*: {len(res['X'])} positive flows; activated nodes {act}",
-               {'X': {f"{k}": v for k, v in res['X'].items()}})
+               {'X': {f"{k}": v for k, v in res['X'].items()},
+                'arc_mix': {f"{a}->{b}": mix_label(m) for (a, b), m in flows_mix.items()}})
     res['flows'] = dict(flows)
+    res['flows_mix'] = flows_mix
     return res
 
 
@@ -887,7 +895,8 @@ def gen_extract_id(inst, idn, d, X, Omega, algo, base_line, S, rid0):
     yield Step(algo, base_line, S, f"id{idn} (h={d['h']}, o={d['o']}, q={d['q']}): "
                f"E_id has {sum(len(v) for v in g.values())} arcs",
                {'E_id': {f"{i}->{j}": q for i in g for j, q in g[i].items()}},
-               viz={'residual': {(i, j): q for i in g for j, q in g[i].items()}, 'node_pulse': d['o']})
+               viz={'residual': {(i, j): q for i in g for j, q in g[i].items()}, 'residual_h': d['h'],
+                    'node_pulse': d['o']})
     T = '⊤'
     absorb = {}
     for k in inst.NF:
@@ -910,20 +919,23 @@ def gen_extract_id(inst, idn, d, X, Omega, algo, base_line, S, rid0):
         f = min(g[i][j] for i, j in arcs)
         bn = min(arcs, key=lambda a: g[a[0]][a[1]])
         real = path[:-1]
-        yield Step(algo, base_line + 3, S, f"path {'→'.join(path)} ; bottleneck f = {f} on {bn[0]}→{bn[1]}",
+        yield Step(algo, base_line + 3, S, f"path {'→'.join(path)} ; bottleneck f = {f} on {bn[0]}→{bn[1]}  "
+                   f"[{f}×h{d['h']} = {f * d['h']}p]",
                    {'path': path, 'f': f}, viz={'path': real, 'bottleneck': bn if bn[1] != T else None})
         rid = rid0 + len(Omega) + 1
         dist = sum(inst.arcs.get((a, b), 0.0) for a, b in zip(real[:-1], real[1:]))
         r = Route(rid, tuple(real), int(f), d['h'], d['o'], real[-1], round(dist, 3), idn)
         Omega.append(r)
         count += 1
-        yield Step(algo, base_line + 4, S, f"Ω ← Ω ∪ {{r{rid}: {r.label()}, f={f}, h={d['h']}}}",
+        yield Step(algo, base_line + 4, S, f"Ω ← Ω ∪ {{r{rid}: {r.label()}, f={f}, h={d['h']}}}  "
+                   f"({f} famil{'y' if f == 1 else 'ies'} of size {d['h']} = {f * d['h']} persons)",
                    {'rid': rid, 'seq': list(real), 'f': f, 'h': d['h'], 'd': dist},
                    viz={'route_add': r})
         for i, j in arcs:
             g[i][j] -= f
         yield Step(algo, base_line + 5, S, f"residual decreased by {f}",
-                   viz={'residual': {(i, j): q for i in g for j, q in g[i].items() if j != T}}, kind='micro')
+                   viz={'residual': {(i, j): q for i in g for j, q in g[i].items() if j != T},
+                        'residual_h': d['h']}, kind='micro')
     return count
 
 
@@ -1203,9 +1215,12 @@ def build_trips(inst, routes, V, Ks, res, pp):
             cons = {rid: f for rid, f in fam.items() if rid not in main}
             rmain = max(main, key=lambda rid: (len(R[rid].seq), R[rid].d))
             persons = sum(R[rid].h * f for rid, f in fam.items())
+            mix = defaultdict(int)
+            for rid, f in fam.items():
+                mix[R[rid].h] += f
             trips.append({'vehicle': v.id, 'k': k, 'routes': sorted(main), 'main': rmain,
                           'seq': list(R[rmain].seq), 'consolidated': cons, 'families': sum(fam.values()),
-                          'persons': persons, 'Tini': res['Ti'][(v.id, k)], 'Tfin': res['Tf'][(v.id, k)],
+                          'persons': persons, 'mix': dict(mix), 'Tini': res['Ti'][(v.id, k)], 'Tfin': res['Tf'][(v.id, k)],
                           'tau': max(pp['tau'][(v.id, rid)] for rid in main),
                           'tau_nr': max(pp['tau_nr'][(v.id, rid)] for rid in main),
                           'origin': R[rmain].origin, 'cap': v.cap, 'rho': v.rho})
@@ -1432,6 +1447,8 @@ def _strip(res):
             out[k] = [str(x) for x in v]
         elif k == 'flows':
             out[k] = {f"{a}->{b}": q for (a, b), q in v.items()}
+        elif k == 'flows_mix':
+            out[k] = {f"{a}->{b}": {str(h): q for h, q in m.items()} for (a, b), m in v.items()}
         elif k == 'subs':
             out[k] = {o: _strip(s) for o, s in v.items()}
         elif k == 'master':
@@ -1439,6 +1456,18 @@ def _strip(res):
         else:
             out[k] = v
     return out
+
+
+def mix_label(mix, persons=True, short=False):
+    """Multicommodity label: {h: families} → '2×h3 + 1×h5 = 11p'
+    (q×hX = q families of size X; families are indivisible commodities)."""
+    items = sorted(((int(h), int(q)) for h, q in (mix or {}).items() if int(q) > 0))
+    if not items:
+        return ''
+    body = (" + " if not short else "+").join(f"{q}×h{h}" for h, q in items)
+    if persons:
+        body += f" = {sum(h * q for h, q in items)}p"
+    return body
 
 
 def json_safe(o):
@@ -1483,6 +1512,15 @@ C = {
 }
 ORIGIN_PALETTE = ['#4cc9f0', '#f72585', '#ffd166', '#06d6a0', '#b388ff', '#ff8c42', '#90be6d',
                   '#f94144', '#577590', '#43aa8b', '#f9c74f', '#9b5de5']
+H_PALETTE = ['#ffffff', '#ffd166', '#06d6a0', '#4cc9f0', '#ff8c42', '#b388ff', '#f94144', '#90be6d',
+             '#f9c74f', '#43aa8b', '#ff99c8', '#a0c4ff']
+
+
+def h_color(h):
+    """Colour of the commodity 'families of size h'."""
+    return H_PALETTE[(int(h) - 1) % len(H_PALETTE)]
+
+
 STAGES = ["Data", "Alg I", "P_I^D", "Alg II", "Alg III", "P_II^D", "Post-opt", "Report"]
 STAGE_SUB = ["G=(N,E,D), f0", "identifiers I", "flow x^F", "routes Ω", "blocks Ω_o",
              "fleet W,F,T", "ρ^ret, τ^op", "JSON + PNG"]
@@ -1560,10 +1598,12 @@ class NetworkCanvas(tk.Canvas):
         self.inst = None
         self.arc_items, self.node_items, self.node_rings = {}, {}, {}
         self.flows, self.node_on, self.residual = {}, set(), {}
+        self.flows_mix, self.residual_h = {}, None
         self.path, self.bottleneck, self.routes = None, None, []
         self.trips, self.tnow = [], None
         self.pulses = {}
         self.tokens_on = True
+        self.show_mix = True
         self.show_dist = True
         self._phase = 0.0
         self.bind('<Configure>', lambda e: self.redraw())
@@ -1582,6 +1622,7 @@ class NetworkCanvas(tk.Canvas):
 
     def reset_state(self):
         self.flows, self.node_on, self.residual = {}, set(), {}
+        self.flows_mix, self.residual_h = {}, None
         self.path, self.bottleneck, self.routes = None, None, []
         self.trips, self.tnow = [], None
         self.pulses = {}
@@ -1635,7 +1676,8 @@ class NetworkCanvas(tk.Canvas):
         k = self.inst.nodes[n].kind
         if k == 'A':
             q = sum(h * c for (h, i), c in self.inst.f0.items() if i == n)
-            return f"{q}p"
+            nf = sum(c for (h, i), c in self.inst.f0.items() if i == n)
+            return f"{nf} fam · {q}p"
         if k == 'F':
             return f"π={self.inst.pi.get(n, '-')}"
         if k == 'R' and self.inst.beta.get(n, 0) < self.inst.P0:
@@ -1649,6 +1691,14 @@ class NetworkCanvas(tk.Canvas):
         for t, c in items:
             self.create_text(x, y, text=t, fill=c, anchor='w', font=('TkDefaultFont', 8))
             x += 8 + 7 * len(t)
+        x, y = 10, self.winfo_height() - 30                      # commodities = family sizes
+        self.create_text(x, y, text="commodities  q×h = q families of size h:", fill=C['muted'], anchor='w',
+                         font=('TkDefaultFont', 8))
+        x += 245
+        for h in self.inst.H[:12]:
+            self.create_oval(x, y - 4, x + 8, y + 4, fill=h_color(h), outline='')
+            self.create_text(x + 11, y, text=f"h={h}", fill=h_color(h), anchor='w', font=('TkDefaultFont', 8, 'bold'))
+            x += 46
 
     # dynamic layer -------------------------------------------------------
     def apply_viz(self, viz):
@@ -1656,6 +1706,10 @@ class NetworkCanvas(tk.Canvas):
             return
         if 'flows' in viz:
             self.flows = dict(viz['flows'])
+        if 'flows_mix' in viz:
+            self.flows_mix = {a: dict(m) for a, m in viz['flows_mix'].items()}
+        if 'residual_h' in viz:
+            self.residual_h = viz['residual_h']
         if 'node_on' in viz:
             self.node_on = set(viz['node_on'])
         if 'residual' in viz:
@@ -1670,6 +1724,7 @@ class NetworkCanvas(tk.Canvas):
         if 'routes' in viz:
             self.routes = list(viz['routes'])
             self.residual = {}
+            self.residual_h = None
             self.path, self.bottleneck = None, None
         if 'fleet' in viz:
             self.trips = viz['fleet']
@@ -1712,10 +1767,48 @@ class NetworkCanvas(tk.Canvas):
         for (i, j), q in self.residual.items():
             if i in self.inst.nodes and j in self.inst.nodes:
                 (x1, y1), (x2, y2) = self.px(i), self.px(j)
-                self.create_rectangle((x1 + x2) / 2 - 9, (y1 + y2) / 2 - 7, (x1 + x2) / 2 + 9, (y1 + y2) / 2 + 7,
-                                      fill=C['card2'], outline=C['accent'], tags='dyn')
-                self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=str(q), fill=C['accent'],
+                txt = f"{q}×h{self.residual_h}" if self.residual_h else str(q)
+                hw = 4 + 3.4 * len(txt)
+                col = h_color(self.residual_h) if self.residual_h else C['accent']
+                self.create_rectangle((x1 + x2) / 2 - hw, (y1 + y2) / 2 - 7, (x1 + x2) / 2 + hw, (y1 + y2) / 2 + 7,
+                                      fill=C['card2'], outline=col, tags='dyn')
+                self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=txt, fill=col,
                                  font=('TkDefaultFont', 8, 'bold'), tags='dyn')
+        # multicommodity labels on arcs: q×h (families of size h) = persons
+        if self.show_mix and self.flows_mix and not self.residual and self.tnow is None \
+                and len(self.flows_mix) <= 60:
+            for (i, j), m in self.flows_mix.items():
+                if i not in self.inst.nodes or j not in self.inst.nodes:
+                    continue
+                (x1, y1), (x2, y2) = self.px(i), self.px(j)
+                L = math.hypot(x2 - x1, y2 - y1) or 1
+                ux, uy = (x2 - x1) / L, (y2 - y1) / L
+                cx, cy = (x1 + x2) / 2 - uy * 13, (y1 + y2) / 2 + ux * 13
+                items = sorted(m.items())
+                parts = [(f"{q}×h{h}", h_color(h)) for h, q in items]
+                tot = f"= {sum(h * q for h, q in items)}p"
+                widths = [6.2 * len(t) for t, _ in parts] + [6.2 * len(tot)]
+                W = sum(widths) + 6 * len(widths)
+                if W <= 0.8 * L:                                     # one line: 2×h3 1×h5 = 11p
+                    x = cx - W / 2
+                    self.create_rectangle(x - 3, cy - 8, x + W + 1, cy + 8, fill='#0b0f19', outline='#5a1a40',
+                                          tags='dyn')
+                    for (t, col), w in zip(parts, widths):
+                        self.create_text(x, cy, text=t, fill=col, anchor='w', font=('TkDefaultFont', 8, 'bold'),
+                                         tags='dyn')
+                        x += w + 6
+                    self.create_text(x, cy, text=tot, fill='#ffe3f1', anchor='w', font=('TkDefaultFont', 8), tags='dyn')
+                else:                                                # stacked chip: one row per family size
+                    rows = parts + [(tot.replace('= ', 'Σ '), '#ffe3f1')]
+                    bw = max(6.2 * len(t) for t, _ in rows) + 8
+                    bh = 11 * len(rows) + 4
+                    sx = cx + (-uy) * (bh / 2 - 6) if abs(ux) > abs(uy) else cx
+                    sy = cy + (ux) * (bh / 2 - 6) if abs(ux) > abs(uy) else cy
+                    x0, y0 = sx - bw / 2, sy - bh / 2
+                    self.create_rectangle(x0, y0, x0 + bw, y0 + bh, fill='#0b0f19', outline='#5a1a40', tags='dyn')
+                    for k, (t, col) in enumerate(rows):
+                        self.create_text(x0 + 4, y0 + 8 + 11 * k, text=t, fill=col, anchor='w',
+                                         font=('TkDefaultFont', 7, 'bold'), tags='dyn')
         # current path σ and bottleneck
         if self.path and len(self.path) >= 2:
             flat = []
@@ -1779,23 +1872,32 @@ class NetworkCanvas(tk.Canvas):
                     if self.pulses[n] <= 0:
                         del self.pulses[n]
                 if self.tokens_on and self.flows and self.tnow is None:       # flowing families
-                    mx = max(self.flows.values())
                     for (i, j), f in self.flows.items():
                         if i not in self.inst.nodes or j not in self.inst.nodes:
                             continue
                         (x1, y1), (x2, y2) = self.px(i), self.px(j)
-                        nt = 1 + int(3 * f / mx)
-                        for t in range(nt):
-                            s = (self._phase + t / nt) % 1.0
-                            x, y = x1 + (x2 - x1) * s, y1 + (y2 - y1) * s
-                            self.create_oval(x - 3, y - 3, x + 3, y + 3, fill='#ffe3f1', outline='', tags='tok')
+                        L = math.hypot(x2 - x1, y2 - y1) or 1
+                        nx_, ny_ = -(y2 - y1) / L, (x2 - x1) / L
+                        mix = sorted((self.flows_mix.get((i, j)) or {0: 1}).items())
+                        nlane = len(mix)
+                        for lane, (h, q) in enumerate(mix):                  # one stream per commodity h
+                            off = (lane - (nlane - 1) / 2) * 5
+                            nt = min(int(q), 4) if h else 2
+                            r = 2.2 + (min(int(h), 6) * 0.45 if h else 1)     # bigger dot = bigger family
+                            col = h_color(h) if h else '#ffe3f1'
+                            for t in range(max(1, nt)):
+                                s = (self._phase + t / max(1, nt) + lane * 0.13) % 1.0
+                                x = x1 + (x2 - x1) * s + nx_ * off
+                                y = y1 + (y2 - y1) * s + ny_ * off
+                                self.create_oval(x - r, y - r, x + r, y + r, fill=col, outline='#0b0f19',
+                                                 tags='tok')
                 for tr, (x, y) in self._vehicle_positions():                  # fleet playback
                     col = origin_color(self.inst, tr['origin'])
                     self.create_rectangle(x - 15, y - 8, x + 15, y + 8, fill=col, outline='white', tags='tok')
                     self.create_text(x, y, text=tr['vehicle'], fill='#0b0f19',
                                      font=('TkDefaultFont', 7, 'bold'), tags='tok')
-                    self.create_text(x, y - 14, text=f"{tr['persons']}p", fill=col,
-                                     font=('TkDefaultFont', 7), tags='tok')
+                    lab = mix_label(tr.get('mix'), short=True) or f"{tr['persons']}p"
+                    self.create_text(x, y - 15, text=lab, fill=col, font=('TkDefaultFont', 8, 'bold'), tags='tok')
                 if self.tnow is not None:
                     self.create_text(self.winfo_width() - 10, 14, anchor='e', fill=C['warn'],
                                      text=f"t = {self.tnow:.1f} units", font=('TkDefaultFont', 10, 'bold'),
@@ -2228,7 +2330,7 @@ class TraceStore:
         return path
 
 
-def draw_network_mpl(ax, inst, flows=None, routes=None, active=None, title=None, trips=None):
+def draw_network_mpl(ax, inst, flows=None, routes=None, active=None, title=None, trips=None, flows_mix=None):
     style_axes(ax, title)
     ax.grid(False)
     ax.set_xticks([]); ax.set_yticks([])
@@ -2242,7 +2344,9 @@ def draw_network_mpl(ax, inst, flows=None, routes=None, active=None, title=None,
                                                                shrinkA=11, shrinkB=11, alpha=0.9))
         if f:
             xm, ym = (P[i][0] + P[j][0]) / 2, (P[i][1] + P[j][1]) / 2
-            ax.text(xm, ym, f"{f}p", color='white', fontsize=7, ha='center', va='center',
+            m = (flows_mix or {}).get((i, j))
+            lab = mix_label(m, short=True) if m else f"{f}p"
+            ax.text(xm, ym, lab, color='white', fontsize=6.5, ha='center', va='center',
                     bbox=dict(boxstyle='round,pad=0.15', fc='#5a1a40', ec='none'))
     if routes:
         seen = defaultdict(int)
@@ -2278,11 +2382,13 @@ def draw_gantt(ax, inst, trips, title="Fleet schedule (Gantt)"):
                 hatch='//' if t['consolidated'] else None, height=0.6)
         if t.get('tau_op') is not None and t.get('rho_ret', 1) == 0:
             ax.barh(y, t['tau_op'] * Dh, left=t['Tini'] * Dh, color='none', edgecolor=C['warn'], lw=2, height=0.6)
-        ax.text((t['Tini'] + dur / 2) * Dh, y, f"k{t['k']}·{t['persons']}p", ha='center', va='center',
+        lab = mix_label(t.get('mix'), short=True) or f"{t['persons']}p"
+        ax.text((t['Tini'] + dur / 2) * Dh, y, f"k{t['k']}: {lab}", ha='center', va='center',
                 fontsize=7, color='#0b0f19', fontweight='bold')
     ax.set_yticks(range(len(vids)))
     ax.set_yticklabels(vids, color=C['fg'])
-    ax.set_xlabel("time (h)   ·  hatched = consolidation  ·  yellow frame = last trip without return (ρ_v=0)")
+    ax.set_xlabel("time (h)  ·  q×h = q families of size h  ·  hatched = consolidation  ·  "
+                  "yellow frame = last trip without return (ρ_v=0)")
 
 
 def save_figure(fig, path):
@@ -3321,6 +3427,12 @@ class EvacLab(tk.Tk):
         self.v_tokens = tk.BooleanVar(value=True)
         ttk.Checkbutton(tl, text="animate families", variable=self.v_tokens,
                         command=lambda: setattr(self.net, 'tokens_on', self.v_tokens.get())).pack(side='right', padx=6)
+        self.v_mixlab = tk.BooleanVar(value=True)
+        cbm = ttk.Checkbutton(tl, text="q×h labels", variable=self.v_mixlab,
+                              command=lambda: (setattr(self.net, 'show_mix', self.v_mixlab.get()),
+                                               self.net.refresh_dynamic()))
+        cbm.pack(side='right', padx=6)
+        ToolTip(cbm, "Show the multicommodity composition on each arc: q×h = q families of size h (persons = Σ q·h)")
         right = ttk.PanedWindow(pw, orient='vertical')
         pw.add(right, weight=2)
         self.xray = CodeXRay(right, self.mono)
@@ -3738,9 +3850,13 @@ class EvacLab(tk.Tk):
         for k, q in (pi.get('flows') or {}).items():
             a, b = k.split('->')
             flows[(a, b)] = q
+        fmix = {}
+        for k, m in (pi.get('flows_mix') or {}).items():
+            a, b = k.split('->')
+            fmix[(a, b)] = {int(h): q for h, q in m.items()}
         act = [j for j, v in (pi.get('Y') or {}).items() if v]
-        draw_network_mpl(ax, inst, flows=flows, active=act,
-                         title=f"P_I^D optimal flow plan · Z_I = {pi.get('obj', 0) or 0:.2f} · persons on arcs · "
+        draw_network_mpl(ax, inst, flows=flows, active=act, flows_mix=fmix,
+                         title=f"P_I^D optimal flow plan · Z_I = {pi.get('obj', 0) or 0:.2f} · q×h = q families of size h · "
                                f"activated: {', '.join(act) if act else '-'}")
         cv.draw_idle()
         fig, cv = self.ana['routes']
