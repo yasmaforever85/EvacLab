@@ -943,7 +943,8 @@ def gen_alg2(inst, I, X):
     """Algorithm II — Annex VII."""
     S = 'Alg II'
     Omega = []
-    yield Step('ALG2', 2, S, "Ω ← ∅", viz={'stage': S, 'clear_routes': True})
+    yield Step('ALG2', 2, S, "Ω ← ∅  (ledger: every family still at its origin, shelters empty)",
+               viz={'stage': S, 'clear_routes': True, 'ledger_reset': True})
     for idn, d in I.items():
         yield Step('ALG2', 3, S, f"identifier id{idn}", {'id': idn})
         n = yield from gen_extract_id(inst, idn, d, X, Omega, 'ALG2', 4, S, 0)
@@ -966,7 +967,8 @@ def route_dict(r):
 def gen_alg3(inst, I, X, Omega_ref=None):
     """Algorithm III — routes partitioned by origin + order-invariance check."""
     S = 'Alg III'
-    yield Step('ALG3', 2, S, "Ω ← ∅ ; Ω_o ← ∅ for all o", viz={'stage': S})
+    yield Step('ALG3', 2, S, "Ω ← ∅ ; Ω_o ← ∅ for all o  (ledger refilled origin by origin)",
+               viz={'stage': S, 'ledger_reset': True, 'clear_routes': True})
     blocks = OrderedDict((o, []) for o in inst.NA)
     for idn, d in I.items():
         blocks[d['o']].append(idn)
@@ -1387,7 +1389,7 @@ def gen_pipeline(inst, opts):
         Omega = list(inst.routes_override)
         yield Step('ALG3', 8, 'Alg III', f"Ω given by the instance ({len(Omega)} routes) — "
                    "P_I^D stage skipped for this P_II^D benchmark", {'Omega': [route_dict(r) for r in Omega]},
-                   viz={'stage': 'Alg III', 'routes': Omega})
+                   viz={'stage': 'Alg III', 'routes': Omega, 'ledger_fill': True})
         results['Omega'] = [route_dict(r) for r in Omega]
     else:
         I = yield from gen_alg1(inst)
@@ -1604,6 +1606,9 @@ class NetworkCanvas(tk.Canvas):
         self.pulses = {}
         self.tokens_on = True
         self.show_mix = True
+        self.ledger = None          # live accounting: families left at origins / lodged at shelters
+        self.show_ledger = True
+        self.flowplay = None        # animated playback of x^F route by route
         self.show_dist = True
         self._phase = 0.0
         self.bind('<Configure>', lambda e: self.redraw())
@@ -1613,16 +1618,125 @@ class NetworkCanvas(tk.Canvas):
     def px(self, n):
         node = self.inst.nodes[n]
         W, H = max(200, self.winfo_width()), max(160, self.winfo_height())
-        return 40 + node.x * (W - 80), 34 + node.y * (H - 70)
+        mx = 108 if self.show_ledger else 40          # side margins leave room for the ledger chips
+        return mx + node.x * (W - 2 * mx), 34 + node.y * (H - 82)
 
     def set_instance(self, inst):
         self.inst = inst
         self.reset_state()
+        self.ledger_init()
         self.redraw()
+
+    # ── live ledger (origins → shelters) ─────────────────────────────────
+    def ledger_init(self):
+        if not self.inst:
+            return
+        tot = defaultdict(dict)
+        for (h, i), q in self.inst.f0.items():
+            if q > 0:
+                tot[i][h] = tot[i].get(h, 0) + q
+        self.ledger = {'tot': {i: dict(m) for i, m in tot.items()},
+                       'left': {i: dict(m) for i, m in tot.items()},
+                       'moving': {i: {} for i in tot},
+                       'shel': {k: {} for k in self.inst.NF}}
+
+    def ledger_depart(self, r):
+        L = self.ledger
+        if not L or r.origin not in L['left']:
+            return
+        L['left'][r.origin][r.h] = L['left'][r.origin].get(r.h, 0) - r.f
+
+    def ledger_arrive(self, r):
+        L = self.ledger
+        if not L:
+            return
+        sh = L['shel'].setdefault(r.dest, {})
+        sh[r.h] = sh.get(r.h, 0) + r.f
+
+    def lodged(self, k):
+        return sum(h * q for h, q in (self.ledger or {}).get('shel', {}).get(k, {}).items())
+
+    def play_flow(self, routes):
+        """Cinematic playback of x^F: each family route leaves its origin, travels σ_r and is lodged at D(r)."""
+        if not routes:
+            return False
+        self.ledger_init()
+        by_o = defaultdict(list)
+        for r in routes:
+            by_o[r.origin].append(r)
+        items, end = [], 0
+        for o, L in by_o.items():
+            for k, r in enumerate(sorted(L, key=lambda r: (r.h, r.rid))):
+                pts = [self.px(n) for n in r.seq if n in self.inst.nodes]
+                plen = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
+                start = 10 + k * 22
+                dur = max(30, int(plen / 5))
+                items.append({'r': r, 'start': start, 'dur': dur, 'state': 0})
+                end = max(end, start + dur)
+        self.flowplay = {'t': 0, 'items': items, 'end': end}
+        self.refresh_dynamic()
+        return True
+
+    def _draw_ledger(self):
+        L = self.ledger
+        if not (self.show_ledger and L and self.inst):
+            return
+        r = self._node_r()
+        f7, f7b = ('TkDefaultFont', 7), ('TkDefaultFont', 7, 'bold')
+        for i, tot in L['tot'].items():                         # origins: families still waiting
+            if i not in self.inst.nodes:
+                continue
+            x, y = self.px(i)
+            hs = sorted(tot)
+            hgt = 10 * len(hs) + 14
+            cw = 84
+            xr = x - r - 6                                   # chip to the LEFT of the origin
+            xl = max(2, xr - cw)
+            y0 = y - hgt / 2 + 6
+            self.create_rectangle(xl, y0 - 6, xr, y0 + hgt - 4, fill='#0b0f19', outline=C['A'], tags='dyn')
+            yy = y0
+            pleft = 0
+            for h in hs:
+                left, t = max(0, L['left'][i].get(h, 0)), tot[h]
+                pleft += left * h
+                self.create_text(xl + 3, yy, text=f"h{h} {left}/{t}", fill=h_color(h), anchor='w', font=f7b, tags='dyn')
+                self.create_rectangle(xr - 30, yy - 3, xr - 4, yy + 3, fill='#202a40', outline='', tags='dyn')
+                if t:
+                    self.create_rectangle(xr - 30, yy - 3, xr - 30 + 26 * left / t, yy + 3, fill=h_color(h),
+                                          outline='', tags='dyn')
+                yy += 10
+            txt, col = (f"{pleft}p waiting", C['warn']) if pleft else ("✓ all departed", C['ok'])
+            self.create_text((xl + xr) / 2, yy + 1, text=txt, fill=col, font=f7b, tags='dyn')
+        for k in self.inst.NF:                                   # shelters: lodged / π_k
+            if k not in self.inst.nodes:
+                continue
+            x, y = self.px(k)
+            cap = self.inst.pi.get(k, 0) or 1
+            lod = self.lodged(k)
+            frac = min(1.0, lod / cap)
+            col = C['ok'] if frac < 0.7 else (C['warn'] if frac < 0.999 else C['err'])
+            mix = sorted((L['shel'].get(k) or {}).items())
+            hgt = 16 + 10 * len(mix)
+            cw = 84
+            xl = x + r * 1.15 + 6                            # chip to the RIGHT of the shelter
+            xl = min(xl, max(200, self.winfo_width()) - cw - 12)
+            cx = xl + cw / 2
+            y0 = y - hgt / 2 + 8
+            self.create_rectangle(xl, y0 - 8, xl + cw, y0 + hgt - 2, fill='#0b0f19', outline=C['F'], tags='dyn')
+            self.create_rectangle(xl + 3, y0 - 5, xl + cw - 3, y0 + 5, fill='#202a40', outline='', tags='dyn')
+            self.create_rectangle(xl + 3, y0 - 5, xl + 3 + (cw - 6) * frac, y0 + 5, fill=col, outline='', tags='dyn')
+            self.create_text(cx, y0, text=f"{lod}/{int(cap)}" + ("  FULL" if frac >= 0.999 else ""),
+                             fill='#0b0f19' if frac > 0.45 else C['fg'], font=f7b, tags='dyn')
+            yy = y0 + 12
+            for h, q in mix:
+                self.create_text(xl + 4, yy, text=f"{q}×h{h} = {q * h}p", fill=h_color(h), anchor='w', font=f7,
+                                 tags='dyn')
+                yy += 10
 
     def reset_state(self):
         self.flows, self.node_on, self.residual = {}, set(), {}
         self.flows_mix, self.residual_h = {}, None
+        self.flowplay = None
         self.path, self.bottleneck, self.routes = None, None, []
         self.trips, self.tnow = [], None
         self.pulses = {}
@@ -1719,10 +1833,19 @@ class NetworkCanvas(tk.Canvas):
             self.bottleneck = viz.get('bottleneck')
         if viz.get('clear_routes'):
             self.routes = []
+        if viz.get('ledger_reset'):
+            self.ledger_init()
         if 'route_add' in viz:
             self.routes.append(viz['route_add'])
+            self.ledger_depart(viz['route_add'])               # families leave the origin …
+            self.ledger_arrive(viz['route_add'])               # … and are lodged at D(r)
         if 'routes' in viz:
             self.routes = list(viz['routes'])
+            if viz.get('ledger_fill'):
+                self.ledger_init()
+                for rr in self.routes:
+                    self.ledger_depart(rr)
+                    self.ledger_arrive(rr)
             self.residual = {}
             self.residual_h = None
             self.path, self.bottleneck = None, None
@@ -1765,7 +1888,7 @@ class NetworkCanvas(tk.Canvas):
                                      tags='dyn', smooth=False)
         # residual labels
         for (i, j), q in self.residual.items():
-            if i in self.inst.nodes and j in self.inst.nodes:
+            if q > 0 and i in self.inst.nodes and j in self.inst.nodes:
                 (x1, y1), (x2, y2) = self.px(i), self.px(j)
                 txt = f"{q}×h{self.residual_h}" if self.residual_h else str(q)
                 hw = 4 + 3.4 * len(txt)
@@ -1821,6 +1944,7 @@ class NetworkCanvas(tk.Canvas):
         if self.bottleneck and all(b in self.inst.nodes for b in self.bottleneck):
             (x1, y1), (x2, y2) = self.px(self.bottleneck[0]), self.px(self.bottleneck[1])
             self.create_line(x1, y1, x2, y2, fill=C['bottle'], width=4, dash=(5, 3), tags='dyn')
+        self._draw_ledger()
         self.tag_raise('dyn')
         self.tag_raise('tok')
 
@@ -1871,7 +1995,36 @@ class NetworkCanvas(tk.Canvas):
                     self.pulses[n] -= 1
                     if self.pulses[n] <= 0:
                         del self.pulses[n]
-                if self.tokens_on and self.flows and self.tnow is None:       # flowing families
+                fp = self.flowplay
+                if fp:                                                         # x^F playback, route by route
+                    fp['t'] += 1
+                    changed = False
+                    for it in fp['items']:
+                        rr = it['r']
+                        if it['state'] == 0 and fp['t'] >= it['start']:
+                            self.ledger_depart(rr); it['state'] = 1; changed = True
+                        if it['state'] == 1 and fp['t'] >= it['start'] + it['dur']:
+                            self.ledger_arrive(rr); it['state'] = 2; changed = True
+                            self.pulses[rr.dest] = 8
+                        if it['state'] == 1:
+                            pts = [self.px(n) for n in rr.seq if n in self.inst.nodes]
+                            if len(pts) >= 2:
+                                x, y = self._along(pts, (fp['t'] - it['start']) / it['dur'])
+                                rad = 4 + min(rr.h, 8) * 0.7
+                                self.create_oval(x - rad, y - rad, x + rad, y + rad, fill=h_color(rr.h),
+                                                 outline='#0b0f19', width=1.5, tags='tok')
+                                self.create_text(x, y - rad - 7, text=f"{rr.f}×h{rr.h}", fill=h_color(rr.h),
+                                                 font=('TkDefaultFont', 8, 'bold'), tags='tok')
+                    if changed:
+                        self.refresh_dynamic()
+                    P0 = self.inst.P0 or 1
+                    tot_l = sum(self.lodged(k) for k in self.inst.NF)
+                    self.create_text(12, 14, anchor='w', fill=C['warn'], font=('TkDefaultFont', 10, 'bold'),
+                                     text=f"x^F playback · lodged {tot_l}/{P0} persons ({100 * tot_l / P0:.0f}%)",
+                                     tags='tok')
+                    if fp['t'] > fp['end'] + 25:
+                        self.flowplay = None
+                if self.tokens_on and self.flows and self.tnow is None and not fp:   # flowing families
                     for (i, j), f in self.flows.items():
                         if i not in self.inst.nodes or j not in self.inst.nodes:
                             continue
@@ -3343,6 +3496,7 @@ class EvacLab(tk.Tk):
         rm.add_command(label="Pause / Resume", command=self.toggle_pause, accelerator="Space")
         rm.add_command(label="Single step", command=self.step_once, accelerator="→")
         rm.add_command(label="Stop", command=self.stop, accelerator="Esc")
+        rm.add_command(label="Play flow x^F animation", command=self.play_flow)
         rm.add_command(label="Play fleet animation", command=self.play_fleet)
         m.add_cascade(label="Run", menu=rm)
         tm = tk.Menu(m, tearoff=0)
@@ -3427,6 +3581,15 @@ class EvacLab(tk.Tk):
         self.v_tokens = tk.BooleanVar(value=True)
         ttk.Checkbutton(tl, text="animate families", variable=self.v_tokens,
                         command=lambda: setattr(self.net, 'tokens_on', self.v_tokens.get())).pack(side='right', padx=6)
+        self.v_ledger = tk.BooleanVar(value=True)
+        cbl = ttk.Checkbutton(tl, text="ledger", variable=self.v_ledger,
+                              command=lambda: (setattr(self.net, 'show_ledger', self.v_ledger.get()),
+                                               self.net.redraw()))
+        cbl.pack(side='right', padx=6)
+        ToolTip(cbl, "Live accounting: families still waiting at each origin (per size h) and lodged/π at each shelter")
+        bpf = ttk.Button(tl, text="▶ Play flow x^F", command=self.play_flow)
+        bpf.pack(side='right', padx=6)
+        ToolTip(bpf, "Animate the optimal flow route by route: families leave the origins and fill the shelters")
         self.v_mixlab = tk.BooleanVar(value=True)
         cbm = ttk.Checkbutton(tl, text="q×h labels", variable=self.v_mixlab,
                               command=lambda: (setattr(self.net, 'show_mix', self.v_mixlab.get()),
@@ -3813,6 +3976,16 @@ class EvacLab(tk.Tk):
     # ── fleet playback ──────────────────────────────────────────────────
     def _on_time(self, v):
         self.net.set_time(float(v))
+
+    def play_flow(self):
+        if self.state in ('running', 'solving'):
+            messagebox.showinfo("Flow", "Wait until the pipeline finishes (or pause it).")
+            return
+        if not self.net.play_flow(self.net.routes):
+            messagebox.showinfo("Flow", "Run the pipeline first: the routes Ω of Algorithm II are needed.")
+            return
+        self.net.tnow = None
+        self.log.add("▶ x^F playback: origins → shelters, route by route", 'stage')
 
     def play_fleet(self):
         trips = self.net.trips

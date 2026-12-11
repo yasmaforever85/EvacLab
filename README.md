@@ -24,6 +24,7 @@ Demand f0(h,i) ──Alg I──► I ──P_I^D──► x^F ──Alg II─�
 ## Features
 
 - **Live X-ray:** highlights the active line of the thesis pseudocode and the actual Python line being executed, with an execution counter per line.
+- **Multicommodity view and live ledger:** each arc shows its flow as `q×h` (q families of size h). Each origin shows the families still waiting per size, and each shelter shows `lodged/π` filling up in real time, during Algorithm II or with **Play flow x^F**.
 - **Animated reticular network:** shows family flows, Algorithm II paths and bottlenecks, family routes, and fleet playback over time.
 - **Model radiography:** shows each constraint family with its row count and builds the sparsity pattern of the constraint matrix A live.
 - **Complexity lab:**
